@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 class AppConstants {
   static const String appName = 'Overwatch';
-  static const String appVersion = '4.7.0-Mobile';
+  static const String appVersion = '4.8.0-Mobile';
   static const String publisher = 'Blackbox THC';
 
   // Default network configuration

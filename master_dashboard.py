@@ -116,17 +116,18 @@ if sys.platform == "win32":
             ci = CURSORINFO()
             ci.cbSize = ctypes.sizeof(CURSORINFO)
             if not user32.GetCursorInfo(ctypes.byref(ci)) or not ci.hCursor or not (ci.flags & 1):
-                return None, 0, 0, None, None
+                return None, 0, 0, None, None, None, None
 
+            cx, cy = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
             cursor_handle = ci.hCursor
             cursor_handle_id = str(cursor_handle)
 
             if cursor_handle in SYSTEM_CURSOR_HANDLES:
-                return cursor_handle_id, 0, 0, None, SYSTEM_CURSOR_HANDLES[cursor_handle]
+                return cursor_handle_id, 0, 0, None, SYSTEM_CURSOR_HANDLES[cursor_handle], cx, cy
 
             ii = ICONINFO()
             if not user32.GetIconInfo(cursor_handle, ctypes.byref(ii)):
-                return cursor_handle_id, 0, 0, None, None
+                return cursor_handle_id, 0, 0, None, None, cx, cy
 
             hx, hy = int(ii.xHotspot), int(ii.yHotspot)
             ii_hbmColor = ii.hbmColor
@@ -158,10 +159,10 @@ if sys.platform == "win32":
 
             success, png_bytes = cv2.imencode('.png', arr)
             b64_png = base64.b64encode(png_bytes.tobytes()).decode('utf-8') if success else None
-            return cursor_handle_id, hx, hy, b64_png, None
+            return cursor_handle_id, hx, hy, b64_png, None, cx, cy
 
         except Exception:
-            return None, 0, 0, None, None
+            return None, 0, 0, None, None, None, None
         finally:
             if hdc_mem:
                 if old_bmp:
@@ -292,7 +293,7 @@ if sys.platform == "win32":
                 self.active = False
 else:
     def capture_active_cursor(cursor_size=32):
-        return None, 0, 0, None, None
+        return None, 0, 0, None, None, None, None
     WindowsKeyboardHook = None
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
@@ -301,7 +302,28 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QGraphicsDropShadowEffect, QSpinBox, QFormLayout,
                              QFileDialog, QMessageBox, QLineEdit, QStackedWidget,
                              QSizePolicy, QCheckBox)
-from PyQt6.QtGui import QPixmap, QImage, QColor, QIcon, QPainter, QCursor, QDrag
+from PyQt6.QtGui import QPixmap, QImage, QColor, QIcon, QPainter, QCursor, QDrag, QPen
+
+
+def draw_cursor_highlight(pixmap, cursor_info, radius=14):
+    """Draw a semi-transparent yellow circle at the remote user's cursor position."""
+    if not cursor_info or not isinstance(cursor_info, dict):
+        return
+    nx = cursor_info.get("x")
+    ny = cursor_info.get("y")
+    if nx is None or ny is None:
+        return
+    try:
+        cx = int(float(nx) * pixmap.width())
+        cy = int(float(ny) * pixmap.height())
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(255, 220, 0, 110))
+        painter.setPen(QPen(QColor(255, 190, 0, 210), max(1, radius // 6)))
+        painter.drawEllipse(cx - radius, cy - radius, radius * 2, radius * 2)
+        painter.end()
+    except Exception:
+        pass
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent, QMimeData, QTimer
 import mss
 
@@ -602,12 +624,28 @@ class AdminScreenCapturer(threading.Thread):
                 if success:
                     frame_bytes = encoded_img.tobytes()
                     cursor_data = None
-                    cid, hx, hy, b64_png, ctype = capture_active_cursor()
-                    if cid:
-                        cursor_data = {"id": cid, "hx": hx, "hy": hy}
+                    cid, hx, hy, b64_png, ctype, cx, cy = capture_active_cursor()
+                    if cx is None or cy is None:
+                        try:
+                            from pynput import mouse as _pmouse
+                            pos = _pmouse.Controller().position
+                            cx, cy = int(pos[0]), int(pos[1])
+                        except Exception:
+                            cx, cy = None, None
+                    if cid or (cx is not None and cy is not None):
+                        cursor_data = {"id": cid or "arrow", "hx": hx, "hy": hy}
+                        if cx is not None and cy is not None:
+                            mon_left = monitor.get("left", 0)
+                            mon_top = monitor.get("top", 0)
+                            mon_w = max(1, monitor.get("width", w))
+                            mon_h = max(1, monitor.get("height", h))
+                            nx = max(0.0, min(1.0, (cx - mon_left) / mon_w))
+                            ny = max(0.0, min(1.0, (cy - mon_top) / mon_h))
+                            cursor_data["x"] = round(nx, 4)
+                            cursor_data["y"] = round(ny, 4)
                         if ctype:
                             cursor_data["type"] = ctype
-                        if cid != self.last_cursor_id or ctype != self.last_cursor_type:
+                        if cid and (cid != self.last_cursor_id or ctype != self.last_cursor_type):
                             self.last_cursor_id = cid
                             self.last_cursor_type = ctype
                             if b64_png:
@@ -1142,6 +1180,7 @@ class StreamCard(QFrame):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation
             )
+            draw_cursor_highlight(scaled, metadata.get("cursor"), radius=8)
             self.viewport.setPixmap(scaled)
 
         fps = metadata.get("fps", 0)
@@ -1276,6 +1315,7 @@ class SingleStreamModal(QDialog):
         if self.remote_control_enabled:
             pkt = Protocol.create_remote_input_packet("release_all", {})
             self.server_thread.send_to_client(self.client_id, pkt)
+        self.render_frame()
         super().closeEvent(event)
 
     def changeEvent(self, event):
@@ -1424,6 +1464,8 @@ class SingleStreamModal(QDialog):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation
                 )
+                if not self.remote_control_enabled:
+                    draw_cursor_highlight(scaled, self.last_metadata.get("cursor"), radius=15)
                 self.viewport.setPixmap(scaled)
 
     def update_frame(self, image_bytes, metadata):
@@ -1496,6 +1538,7 @@ class SingleStreamModal(QDialog):
                 self.kb_hook.uninstall()
             pkt = Protocol.create_remote_input_packet("release_all", {})
             self.server_thread.send_to_client(self.client_id, pkt)
+        self.render_frame()
 
     def alert_this_user(self):
         pkt = Protocol.create_alert_packet(image_b64=get_attention_image_b64())

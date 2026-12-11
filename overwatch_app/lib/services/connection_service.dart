@@ -151,6 +151,14 @@ class ConnectionService extends ChangeNotifier {
         client.fps = frame.fps;
         client.width = frame.width;
         client.height = frame.height;
+        if (frame.cursor != null) {
+          final cx = frame.cursor!['x'];
+          final cy = frame.cursor!['y'];
+          if (cx is num && cy is num) {
+            client.cursorX = cx.toDouble();
+            client.cursorY = cy.toDouble();
+          }
+        }
         client.lastSeen = DateTime.now();
         notifyListeners();
       } else if (type == PacketType.clientListUpdate) {

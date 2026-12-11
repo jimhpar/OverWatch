@@ -7,7 +7,7 @@ def build_apk():
     project_root = os.path.dirname(os.path.abspath(__file__))
     app_dir = os.path.join(project_root, "overwatch_app")
     
-    version = "4.7.0"
+    version = "4.8.0"
     universal_apk_name = f"Overwatch-v{version}.apk"
     arm64_apk_name = f"Overwatch-v{version}-arm64.apk"
 

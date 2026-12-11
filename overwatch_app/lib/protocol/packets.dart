@@ -69,6 +69,8 @@ class ClientInfo {
   Uint8List? latestFrame;
   int width;
   int height;
+  double? cursorX;
+  double? cursorY;
   DateTime lastSeen;
 
   ClientInfo({
@@ -80,6 +82,8 @@ class ClientInfo {
     this.latestFrame,
     this.width = 1920,
     this.height = 1080,
+    this.cursorX,
+    this.cursorY,
     DateTime? lastSeen,
   }) : lastSeen = lastSeen ?? DateTime.now();
 

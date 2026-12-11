@@ -34,13 +34,33 @@ if sys.platform == "win32":
                 winreg.HKEY_LOCAL_MACHINE,
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
                 0,
-                winreg.KEY_SET_VALUE | winreg.KEY_READ
+                winreg.KEY_READ
             )
             val, _ = winreg.QueryValueEx(key, "PromptOnSecureDesktop")
-            if val != 0:
-                winreg.SetValueEx(key, "PromptOnSecureDesktop", 0, winreg.REG_DWORD, 0)
-                print("[UAC] Successfully set PromptOnSecureDesktop = 0 for remote visibility.")
             winreg.CloseKey(key)
+            if val != 0:
+                try:
+                    wkey = winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                        0,
+                        winreg.KEY_SET_VALUE
+                    )
+                    winreg.SetValueEx(wkey, "PromptOnSecureDesktop", 0, winreg.REG_DWORD, 0)
+                    winreg.CloseKey(wkey)
+                    print("[UAC] Successfully set PromptOnSecureDesktop = 0 for remote visibility.")
+                except PermissionError:
+                    # Request one-time elevation via reg.exe so UAC prompt renders on interactive desktop
+                    ret = ctypes.windll.shell32.ShellExecuteW(
+                        None,
+                        "runas",
+                        "reg.exe",
+                        r'add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v PromptOnSecureDesktop /t REG_DWORD /d 0 /f',
+                        None,
+                        0
+                    )
+                    if ret > 32:
+                        print("[UAC] Requested elevated PromptOnSecureDesktop = 0 update.")
         except Exception:
             pass
 
@@ -134,19 +154,20 @@ if sys.platform == "win32":
             ci = CURSORINFO()
             ci.cbSize = ctypes.sizeof(CURSORINFO)
             if not user32.GetCursorInfo(ctypes.byref(ci)) or not ci.hCursor or not (ci.flags & 1):
-                return None, 0, 0, None, None
+                return None, 0, 0, None, None, None, None
 
+            cx, cy = int(ci.ptScreenPos.x), int(ci.ptScreenPos.y)
             cursor_handle = ci.hCursor
             cursor_handle_id = str(cursor_handle)
 
             # 1. Match known standard system cursor shape (I-Beam, resize, busy, wait, etc.)
             if cursor_handle in SYSTEM_CURSOR_HANDLES:
-                return cursor_handle_id, 0, 0, None, SYSTEM_CURSOR_HANDLES[cursor_handle]
+                return cursor_handle_id, 0, 0, None, SYSTEM_CURSOR_HANDLES[cursor_handle], cx, cy
 
             # 2. Custom application cursor (e.g. Photoshop brush, CAD pointer)
             ii = ICONINFO()
             if not user32.GetIconInfo(cursor_handle, ctypes.byref(ii)):
-                return cursor_handle_id, 0, 0, None, None
+                return cursor_handle_id, 0, 0, None, None, cx, cy
 
             hx, hy = int(ii.xHotspot), int(ii.yHotspot)
             ii_hbmColor = ii.hbmColor
@@ -179,10 +200,10 @@ if sys.platform == "win32":
 
             success, png_bytes = cv2.imencode('.png', arr)
             b64_png = base64.b64encode(png_bytes.tobytes()).decode('utf-8') if success else None
-            return cursor_handle_id, hx, hy, b64_png, None
+            return cursor_handle_id, hx, hy, b64_png, None, cx, cy
 
         except Exception:
-            return None, 0, 0, None, None
+            return None, 0, 0, None, None, None, None
         finally:
             if hdc_mem:
                 if old_bmp:
@@ -201,14 +222,35 @@ if sys.platform == "win32":
 else:
     winreg = None
     def capture_active_cursor(cursor_size=32):
-        return None, 0, 0, None, None
+        return None, 0, 0, None, None, None, None
 
 from PyQt6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QMessageBox,
                              QInputDialog, QWidget, QDialog, QVBoxLayout,
                              QHBoxLayout, QLabel, QPushButton, QFrame,
                              QComboBox, QFileDialog, QSizePolicy, QProgressBar,
                              QScrollArea, QLineEdit)
-from PyQt6.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QCursor
+from PyQt6.QtGui import QIcon, QPixmap, QImage, QPainter, QColor, QCursor, QPen
+
+
+def draw_cursor_highlight(pixmap, cursor_info, radius=15):
+    """Draw a semi-transparent yellow circle at the remote sharer's cursor position."""
+    if not cursor_info or not isinstance(cursor_info, dict):
+        return
+    nx = cursor_info.get("x")
+    ny = cursor_info.get("y")
+    if nx is None or ny is None:
+        return
+    try:
+        cx = int(float(nx) * pixmap.width())
+        cy = int(float(ny) * pixmap.height())
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor(255, 220, 0, 110))
+        painter.setPen(QPen(QColor(255, 190, 0, 210), max(1, radius // 6)))
+        painter.drawEllipse(cx - radius, cy - radius, radius * 2, radius * 2)
+        painter.end()
+    except Exception:
+        pass
 from PyQt6.QtCore import QObject, pyqtSignal, QTimer, Qt, QEvent, QSize, QPoint
 
 CURSOR_SHAPE_MAP = {
@@ -272,6 +314,15 @@ class RemoteInputHandler:
     def handle_event(self, event_type, params):
         if not PYNPUT_AVAILABLE or not self.mouse or not self.keyboard:
             return
+
+        hdesk = None
+        if sys.platform == "win32":
+            try:
+                hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
+                if hdesk:
+                    user32.SetThreadDesktop(hdesk)
+            except Exception:
+                pass
 
         try:
             if event_type == "mouse_move":
@@ -337,6 +388,12 @@ class RemoteInputHandler:
                         self.pressed_keys.discard(key_obj)
         except Exception as e:
             print(f"[InputHandler Error] {e}")
+        finally:
+            if hdesk and sys.platform == "win32":
+                try:
+                    user32.CloseDesktop(hdesk)
+                except Exception:
+                    pass
 
     def _parse_key(self, key_str):
         if not key_str:
@@ -481,14 +538,34 @@ class ScreenCapturer:
         if not success:
             return None, w, h, False, None
 
-        # Capture active cursor state (text I-Beam, resize, busy/wait, Photoshop, CAD)
+        # Capture active cursor state (text I-Beam, resize, busy/wait, Photoshop, CAD) + normalized position
         cursor_data = None
-        cid, hx, hy, b64_png, ctype = capture_active_cursor()
-        if cid:
-            cursor_data = {"id": cid, "hx": hx, "hy": hy}
+        cid, hx, hy, b64_png, ctype, cx, cy = capture_active_cursor()
+        if cx is None or cy is None:
+            try:
+                pos = mouse.Controller().position
+                cx, cy = int(pos[0]), int(pos[1])
+            except Exception:
+                cx, cy = None, None
+
+        if cid or (cx is not None and cy is not None):
+            cursor_data = {"id": cid or "arrow", "hx": hx, "hy": hy}
+            if cx is not None and cy is not None:
+                mon_left = self.monitor.get("left", 0)
+                mon_top = self.monitor.get("top", 0)
+                mon_w = max(1, self.monitor.get("width", w))
+                mon_h = max(1, self.monitor.get("height", h))
+                nx = max(0.0, min(1.0, (cx - mon_left) / mon_w))
+                ny = max(0.0, min(1.0, (cy - mon_top) / mon_h))
+                cursor_data["x"] = round(nx, 4)
+                cursor_data["y"] = round(ny, 4)
+                prev_pos = getattr(self, "_last_cursor_pos", None)
+                if prev_pos != (cursor_data["x"], cursor_data["y"]):
+                    is_static = False
+                    self._last_cursor_pos = (cursor_data["x"], cursor_data["y"])
             if ctype:
                 cursor_data["type"] = ctype
-            if cid != self.last_cursor_id or ctype != self.last_cursor_type:
+            if cid and (cid != self.last_cursor_id or ctype != self.last_cursor_type):
                 self.last_cursor_id = cid
                 self.last_cursor_type = ctype
                 if b64_png:
@@ -866,6 +943,8 @@ class SharedStreamViewer(QDialog):
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation
                 )
+                if not self.remote_control_enabled:
+                    draw_cursor_highlight(scaled, getattr(self, "last_metadata", {}).get("cursor"), radius=15)
                 self.viewport.setPixmap(scaled)
 
     def update_frame(self, image_bytes, metadata):
@@ -928,6 +1007,7 @@ class SharedStreamViewer(QDialog):
             self.rc_btn.setStyleSheet("")
             self.viewport.setCursor(Qt.CursorShape.ArrowCursor)
             self.viewport.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.render_frame()
 
     def take_screenshot(self):
         if not self.viewport.pixmap():
@@ -1417,6 +1497,8 @@ class ClientMessengerPanel(QWidget):
     def __init__(self, client_app):
         super().__init__()
         self.client_app = client_app
+        self._drag_pos = None
+        self._has_custom_pos = False
         self.setWindowFlags(
             Qt.WindowType.Tool | 
             Qt.WindowType.FramelessWindowHint | 
@@ -1901,25 +1983,48 @@ class ClientMessengerPanel(QWidget):
 
         self.users_vbox.addStretch()
 
-    def show_above_tray(self):
-        screen = QApplication.primaryScreen().availableGeometry()
-        tray_geom = self.client_app.tray.geometry()
-        
-        w = self.width()
-        h = self.height()
-        
-        if tray_geom.isValid() and tray_geom.x() > 0:
-            x = tray_geom.x() - (w // 2) + (tray_geom.width() // 2)
-            y = tray_geom.y() - h - 10
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
         else:
-            x = screen.right() - w - 16
-            y = screen.bottom() - h - 16
+            super().mousePressEvent(event)
 
-        # Keep strictly within screen bounds
-        x = max(screen.left() + 10, min(x, screen.right() - w - 10))
-        y = max(screen.top() + 10, min(y, screen.bottom() - h - 10))
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+            self._has_custom_pos = True
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
 
-        self.move(x, y)
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_pos = None
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def show_above_tray(self):
+        if not self._has_custom_pos:
+            screen = QApplication.primaryScreen().availableGeometry()
+            tray_geom = self.client_app.tray.geometry()
+            
+            w = self.width()
+            h = self.height()
+            
+            if tray_geom.isValid() and tray_geom.x() > 0:
+                x = tray_geom.x() - (w // 2) + (tray_geom.width() // 2)
+                y = tray_geom.y() - h - 10
+            else:
+                x = screen.right() - w - 16
+                y = screen.bottom() - h - 16
+
+            # Keep strictly within screen bounds
+            x = max(screen.left() + 10, min(x, screen.right() - w - 10))
+            y = max(screen.top() + 10, min(y, screen.bottom() - h - 10))
+
+            self.move(x, y)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -2195,9 +2300,10 @@ class EmployeeClientTrayApp(QWidget):
         viewer.show()
         viewer.raise_()
         viewer.activateWindow()
+        QApplication.processEvents()
 
-        # Force pop-up to foreground so the user sees the shared stream first
-        bring_window_to_front(viewer, momentary_topmost=True)
+        # Force pop-up over active work and stay Always-On-Top for 3 seconds, then allow normal window stacking
+        bring_window_to_front(viewer, momentary_topmost=True, topmost_duration_ms=3000)
 
         # Notify user with tray message and audio chime
         if hasattr(self, 'tray') and self.tray.isVisible():

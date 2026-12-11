@@ -113,8 +113,8 @@ executables = [
 
 setup(
     name="Overwatch",
-    version="4.7.0",
-    description="Overwatch LAN Live Screen Monitoring System v4.7.0",
+    version="4.8.0",
+    description="Overwatch LAN Live Screen Monitoring System v4.8.0",
     author="Blackbox THC",
     author_email="",
     options={

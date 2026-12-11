@@ -78,14 +78,14 @@ class SingleInstanceController(QObject):
             self.server = None
 
 
-def bring_window_to_front(widget_or_hwnd, momentary_topmost=True):
+def bring_window_to_front(widget_or_hwnd, momentary_topmost=True, topmost_duration_ms=0):
     """
     Forces a window to pop up directly in the user's foreground on Windows,
     bypassing Windows Foreground Lock Timeout so the user sees it first.
     
-    If momentary_topmost=True:
-    Temporarily brings the window over all background windows, then releases
-    the topmost lock so the user can freely interact with other windows normally.
+    If topmost_duration_ms > 0:
+    Keeps the window Always-On-Top (HWND_TOPMOST) for topmost_duration_ms milliseconds,
+    then cleanly releases the topmost lock (HWND_NOTOPMOST) so the user can click other windows.
     """
     try:
         # Determine HWND
@@ -104,6 +104,7 @@ def bring_window_to_front(widget_or_hwnd, momentary_topmost=True):
             SWP_NOMOVE = 0x0002
             SWP_NOSIZE = 0x0001
             SWP_SHOWWINDOW = 0x0040
+            SWP_NOACTIVATE = 0x0010
 
             # 1. Restore window if minimized
             user32.ShowWindow(hwnd, SW_RESTORE)
@@ -119,14 +120,23 @@ def bring_window_to_front(widget_or_hwnd, momentary_topmost=True):
 
             try:
                 # 3. Bring directly to top
-                if momentary_topmost:
+                if momentary_topmost or topmost_duration_ms > 0:
                     user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
                 
                 user32.SetForegroundWindow(hwnd)
                 user32.BringWindowToTop(hwnd)
 
-                # 4. Release topmost lock so other windows can normally stack over it if user clicks them
-                if momentary_topmost:
+                # 4. Release topmost lock after delay (or immediately if topmost_duration_ms == 0)
+                if topmost_duration_ms > 0:
+                    from PyQt6.QtCore import QTimer
+                    def _release_topmost():
+                        try:
+                            if user32.IsWindow(hwnd):
+                                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                        except Exception:
+                            pass
+                    QTimer.singleShot(topmost_duration_ms, _release_topmost)
+                elif momentary_topmost:
                     user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
 
             finally:

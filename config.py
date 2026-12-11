@@ -5,7 +5,7 @@ class Config:
     # Application Branding & Metadata
     APP_NAME = "Overwatch"
     APP_TITLE = "Overwatch - LAN Live Screen Monitor"
-    VERSION = "4.7.0"
+    VERSION = "4.8.0"
     
     # GitHub Repository & Auto-Update Configuration
     GITHUB_REPO = "jimhpar/OverWatch_Lan_Remote"

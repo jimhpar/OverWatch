@@ -294,8 +294,10 @@ class ExpandedViewerScreen extends StatefulWidget {
 
 class _ExpandedViewerScreenState extends State<ExpandedViewerScreen> {
   final GlobalKey _imageKey = GlobalKey();
+  bool _remoteControlEnabled = false;
 
   void _sendNormalizedClick(Offset globalPos, String button) {
+    if (!_remoteControlEnabled) return;
     final renderBox = _imageKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
 
@@ -321,6 +323,7 @@ class _ExpandedViewerScreenState extends State<ExpandedViewerScreen> {
   }
 
   void _sendNormalizedMove(Offset globalPos) {
+    if (!_remoteControlEnabled) return;
     final renderBox = _imageKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox == null) return;
 
@@ -351,8 +354,20 @@ class _ExpandedViewerScreenState extends State<ExpandedViewerScreen> {
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
         ),
         actions: [
+          IconButton(
+            tooltip: _remoteControlEnabled ? 'Remote Control: ON' : 'Remote Control: OFF',
+            icon: Icon(
+              _remoteControlEnabled ? Icons.gamepad : Icons.visibility,
+              color: _remoteControlEnabled ? AppConstants.accentGreen : AppConstants.accentOrange,
+            ),
+            onPressed: () {
+              setState(() {
+                _remoteControlEnabled = !_remoteControlEnabled;
+              });
+            },
+          ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Center(
               child: Text(
                 '${widget.client.fps.toStringAsFixed(1)} FPS • ${widget.client.width}x${widget.client.height}',
@@ -368,11 +383,49 @@ class _ExpandedViewerScreenState extends State<ExpandedViewerScreen> {
           onLongPressStart: (details) => _sendNormalizedClick(details.globalPosition, 'right'),
           onPanUpdate: (details) => _sendNormalizedMove(details.globalPosition),
           child: widget.client.latestFrame != null
-              ? Image.memory(
-                  widget.client.latestFrame!,
-                  key: _imageKey,
-                  fit: BoxFit.contain,
-                  gaplessPlayback: true,
+              ? Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    Image.memory(
+                      widget.client.latestFrame!,
+                      key: _imageKey,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                    ),
+                    if (!_remoteControlEnabled &&
+                        widget.client.cursorX != null &&
+                        widget.client.cursorY != null)
+                      Positioned.fill(
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final cx = widget.client.cursorX! * constraints.maxWidth;
+                            final cy = widget.client.cursorY! * constraints.maxHeight;
+                            return IgnorePointer(
+                              child: Stack(
+                                children: [
+                                  Positioned(
+                                    left: cx - 14,
+                                    top: cy - 14,
+                                    child: Container(
+                                      width: 28,
+                                      height: 28,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: const Color(0x6EFFDC00),
+                                        border: Border.all(
+                                          color: const Color(0xD2FFBE00),
+                                          width: 2,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                  ],
                 )
               : const Center(
                   child: Text(

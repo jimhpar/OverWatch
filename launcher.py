@@ -292,7 +292,24 @@ def launch_manager(instance_controller=None):
 
 
 def launch_client(instance_controller=None):
-    """Start the Employee Client."""
+    """Start the Employee Client (request elevation on Windows so UAC prompts are controllable)."""
+    if sys.platform == "win32" and "--no-elevate" not in sys.argv:
+        try:
+            import ctypes
+            if not ctypes.windll.shell32.IsUserAnAdmin():
+                if instance_controller:
+                    instance_controller.cleanup()
+                if getattr(sys, 'frozen', False):
+                    exe = sys.executable
+                    params = " ".join([f'"{a}"' for a in sys.argv[1:]] + ["--no-elevate"])
+                else:
+                    exe = sys.executable
+                    params = " ".join([f'"{os.path.abspath(__file__)}"'] + [f'"{a}"' for a in sys.argv[1:]] + ["--no-elevate"])
+                ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+                if ret > 32:
+                    sys.exit(0)
+        except Exception:
+            pass
     from employee_client import main as client_main
     client_main(instance_controller=instance_controller)
 
@@ -313,7 +330,7 @@ def main():
                     except Exception:
                         pass
 
-            myappid = "blackbox.overwatch.lanmonitor.4_7_0"
+            myappid = "blackbox.overwatch.lanmonitor.4_8_0"
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
         # Clean any old leftover files or residue from previous installations/upgrades
