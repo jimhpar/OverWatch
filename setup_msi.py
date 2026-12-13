@@ -29,8 +29,10 @@ if sys.platform == "win32":
 # Include all required data files and packages
 build_exe_options = {
     "include_msvcr": True,
+    "zip_include_packages": ["*"],
+    "zip_exclude_packages": ["PyQt6", "cv2", "numpy", "pynput", "mss", "websockets"],
     "packages": [
-        "os", "sys", "json", "asyncio", "socket", "threading", "traceback",
+        "os", "sys", "json", "asyncio", "socket", "threading", "traceback", "re",
         "PyQt6", "websockets", "mss", "cv2", "pynput", "numpy",
     ],
     "include_files": [
