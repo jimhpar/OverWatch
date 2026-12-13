@@ -319,10 +319,12 @@ def launch_client(instance_controller=None):
                 if getattr(sys, 'frozen', False):
                     exe = sys.executable
                     params = " ".join([f'"{a}"' for a in sys.argv[1:]] + ["--no-elevate"])
+                    work_dir = os.path.dirname(exe)
                 else:
                     exe = sys.executable
                     params = " ".join([f'"{os.path.abspath(__file__)}"'] + [f'"{a}"' for a in sys.argv[1:]] + ["--no-elevate"])
-                ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
+                    work_dir = os.path.dirname(os.path.abspath(__file__))
+                ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, work_dir, 1)
                 if ret > 32:
                     sys.exit(0)
         except Exception:
@@ -366,11 +368,14 @@ def main():
             print("[Launcher] Another Overwatch instance is already running. Signaled existing instance to activate. Exiting cleanly.")
             sys.exit(0)
 
-        # Check for --switch-role flag to force role selection
+        # Check for --switch-role or --role <manager|client> flag
         force_select = "--switch-role" in sys.argv
-
         role = None
-        if not force_select:
+        if "--role" in sys.argv:
+            idx = sys.argv.index("--role")
+            if idx + 1 < len(sys.argv) and sys.argv[idx + 1] in ("manager", "client"):
+                role = sys.argv[idx + 1]
+        if not role and not force_select:
             role = load_saved_role()
 
         if not role:
@@ -388,14 +393,25 @@ def main():
             print(f"[Launcher] Unknown role: {role}")
             sys.exit(1)
 
-    except Exception:
-        crash_log = os.path.join(get_app_dir(), "crash_log.txt")
+    except Exception as exc:
+        crash_log = os.path.join(os.path.expanduser("~"), "overwatch_crash_log.txt")
         try:
             with open(crash_log, "w", encoding="utf-8") as f:
                 traceback.print_exc(file=f)
         except Exception:
             pass
         traceback.print_exc()
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.user32.MessageBoxW(
+                    0,
+                    f"Overwatch failed to start:\n\n{exc}\n\nDetails saved to:\n{crash_log}",
+                    "Overwatch Startup Error",
+                    0x10
+                )
+            except Exception:
+                pass
         raise
 
 
