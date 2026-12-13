@@ -591,12 +591,15 @@ class AdminScreenCapturer(threading.Thread):
         monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
         last_time = time.time()
         fps_counter = 0
-        current_fps = 10.0
+        current_fps = 12.0
         frame_idx = 0
+        prev_gray = None
+        last_cursor_pos = None
 
         while self.running:
             start_t = time.time()
             if not self.server_thread.has_active_admin_share():
+                prev_gray = None
                 time.sleep(0.2)
                 continue
 
@@ -610,47 +613,65 @@ class AdminScreenCapturer(threading.Thread):
                 frame_bgr = cv2.cvtColor(frame_bgra, cv2.COLOR_BGRA2BGR)
                 h, w = frame_bgr.shape[:2]
 
-                jpeg_quality = Config.QUALITY_PRESETS[Config.DEFAULT_QUALITY_PRESET]["jpeg_quality"]
-                scale = Config.QUALITY_PRESETS[Config.DEFAULT_QUALITY_PRESET]["scale"]
-
-                if scale != 1.0:
-                    tw, th = int(w * scale), int(h * scale)
+                # Preserve Full HD (1920x1080) broadcast resolution; only downscale if display > FHD
+                max_w, max_h = 1920, 1080
+                if w > max_w or h > max_h:
+                    ratio = min(max_w / w, max_h / h)
+                    tw, th = int(w * ratio), int(h * ratio)
                     frame_to_encode = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_AREA)
                 else:
                     frame_to_encode = frame_bgr
 
-                encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality]
+                # Lightweight static-screen detection to save LAN bandwidth when idle
+                small_gray = cv2.resize(cv2.cvtColor(frame_to_encode, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)
+                is_static = False
+                if prev_gray is not None and prev_gray.shape == small_gray.shape:
+                    diff = float(np.mean(cv2.absdiff(prev_gray, small_gray)))
+                    if diff < Config.STATIC_DELTA_THRESHOLD:
+                        is_static = True
+                prev_gray = small_gray
+
+                # Capture active cursor + normalized position
+                cursor_data = None
+                cid, hx, hy, b64_png, ctype, cx, cy = capture_active_cursor()
+                if cx is None or cy is None:
+                    try:
+                        from pynput import mouse as _pmouse
+                        pos = _pmouse.Controller().position
+                        cx, cy = int(pos[0]), int(pos[1])
+                    except Exception:
+                        cx, cy = None, None
+                if cid or (cx is not None and cy is not None):
+                    cursor_data = {"id": cid or "arrow", "hx": hx, "hy": hy}
+                    if cx is not None and cy is not None:
+                        mon_left = monitor.get("left", 0)
+                        mon_top = monitor.get("top", 0)
+                        mon_w = max(1, monitor.get("width", w))
+                        mon_h = max(1, monitor.get("height", h))
+                        nx = max(0.0, min(1.0, (cx - mon_left) / mon_w))
+                        ny = max(0.0, min(1.0, (cy - mon_top) / mon_h))
+                        cursor_data["x"] = round(nx, 4)
+                        cursor_data["y"] = round(ny, 4)
+                        if last_cursor_pos != (cursor_data["x"], cursor_data["y"]):
+                            is_static = False
+                            last_cursor_pos = (cursor_data["x"], cursor_data["y"])
+                    if ctype:
+                        cursor_data["type"] = ctype
+                    if cid and (cid != self.last_cursor_id or ctype != self.last_cursor_type):
+                        self.last_cursor_id = cid
+                        self.last_cursor_type = ctype
+                        if b64_png:
+                            cursor_data["png"] = b64_png
+
+                encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 70]
                 success, encoded_img = cv2.imencode('.jpg', frame_to_encode, encode_param)
                 if success:
                     frame_bytes = encoded_img.tobytes()
-                    cursor_data = None
-                    cid, hx, hy, b64_png, ctype, cx, cy = capture_active_cursor()
-                    if cx is None or cy is None:
-                        try:
-                            from pynput import mouse as _pmouse
-                            pos = _pmouse.Controller().position
-                            cx, cy = int(pos[0]), int(pos[1])
-                        except Exception:
-                            cx, cy = None, None
-                    if cid or (cx is not None and cy is not None):
-                        cursor_data = {"id": cid or "arrow", "hx": hx, "hy": hy}
-                        if cx is not None and cy is not None:
-                            mon_left = monitor.get("left", 0)
-                            mon_top = monitor.get("top", 0)
-                            mon_w = max(1, monitor.get("width", w))
-                            mon_h = max(1, monitor.get("height", h))
-                            nx = max(0.0, min(1.0, (cx - mon_left) / mon_w))
-                            ny = max(0.0, min(1.0, (cy - mon_top) / mon_h))
-                            cursor_data["x"] = round(nx, 4)
-                            cursor_data["y"] = round(ny, 4)
-                        if ctype:
-                            cursor_data["type"] = ctype
-                        if cid and (cid != self.last_cursor_id or ctype != self.last_cursor_type):
-                            self.last_cursor_id = cid
-                            self.last_cursor_type = ctype
-                            if b64_png:
-                                cursor_data["png"] = b64_png
-                    self.server_thread.broadcast_admin_frame(frame_bytes, current_fps, w, h, cursor_data=cursor_data)
+                    enc_h, enc_w = frame_to_encode.shape[:2]
+                    self.server_thread.broadcast_admin_frame(
+                        frame_bytes, current_fps, enc_w, enc_h,
+                        cursor_data=cursor_data, is_static=is_static
+                    )
 
                 fps_counter += 1
                 now = time.time()
@@ -659,7 +680,7 @@ class AdminScreenCapturer(threading.Thread):
                     fps_counter = 0
                     last_time = now
 
-                target_fps = Config.DEFAULT_TARGET_FPS
+                target_fps = Config.MIN_STATIC_FPS if is_static else max(12, Config.DEFAULT_TARGET_FPS)
                 delay = max(0.001, (1.0 / target_fps) - (time.time() - start_t))
                 time.sleep(delay)
             except Exception:
@@ -688,6 +709,8 @@ class MasterWebSocketServer(QThread):
         self.pending_peer_requests = {} # req_id -> dict
         self.admin_input_handler = RemoteInputHandler()
         self.loop = None
+        self._share_sending = set()     # client_ids currently sending a SHARE_STREAM_FRAME
+        self._share_pending = {}        # client_id -> newest pending SHARE_STREAM_FRAME packet_str
 
     def run(self):
         self.loop = asyncio.new_event_loop()
@@ -696,7 +719,15 @@ class MasterWebSocketServer(QThread):
 
     async def _start_server(self):
         self.log_emitted.emit(f"Starting WebSocket server on {self.host}:{self.port}...")
-        async with websockets.serve(self._handle_client, self.host, self.port, max_size=10_000_000):
+        async with websockets.serve(
+            self._handle_client,
+            self.host,
+            self.port,
+            max_size=10_000_000,
+            compression=None,
+            ping_interval=20,
+            ping_timeout=20,
+        ):
             self.log_emitted.emit(f"Master Dashboard Server listening at ws://{Config.get_local_ip()}:{self.port}")
             while self.running:
                 await asyncio.sleep(1)
@@ -778,7 +809,7 @@ class MasterWebSocketServer(QThread):
                                     cursor_data=cursor_data
                                 )
                                 for tid in list(sess_data.get("targets", [])):
-                                    self.send_to_client(tid, share_pkt)
+                                    self.send_share_frame_to_client(tid, share_pkt)
 
                 elif pkt_type == PacketType.CLIENT_STOP_SHARE_REQ:
                     src_id = data.get("client_id", client_id)
@@ -913,6 +944,37 @@ class MasterWebSocketServer(QThread):
             ws = self.active_clients[client_id]
             asyncio.run_coroutine_threadsafe(ws.send(packet_str), self.loop)
 
+    def send_share_frame_to_client(self, client_id, packet_str):
+        """Drop-stale latest-frame dispatcher for SHARE_STREAM_FRAME.
+        Ensures slow clients never accumulate stale frame queues or stall other clients."""
+        if self.loop and client_id in self.active_clients:
+            self.loop.call_soon_threadsafe(self._enqueue_share_frame, client_id, packet_str)
+
+    def _enqueue_share_frame(self, client_id, packet_str):
+        if client_id not in self.active_clients:
+            self._share_pending.pop(client_id, None)
+            return
+        self._share_pending[client_id] = packet_str
+        if client_id not in self._share_sending:
+            self._share_sending.add(client_id)
+            asyncio.ensure_future(self._drain_share_frames(client_id))
+
+    async def _drain_share_frames(self, client_id):
+        try:
+            while client_id in self._share_pending and client_id in self.active_clients:
+                pkt = self._share_pending.pop(client_id)
+                ws = self.active_clients.get(client_id)
+                if not ws:
+                    break
+                try:
+                    await asyncio.wait_for(ws.send(pkt), timeout=0.6)
+                except Exception:
+                    break
+        finally:
+            self._share_sending.discard(client_id)
+            if client_id not in self.active_clients:
+                self._share_pending.pop(client_id, None)
+
     def broadcast(self, packet_str):
         if self.loop:
             for ws in list(self.active_clients.values()):
@@ -987,12 +1049,15 @@ class MasterWebSocketServer(QThread):
     def has_active_admin_share(self):
         return any(s.get("source_id") == "ADMIN_PC" for s in self.share_sessions.values())
 
-    def broadcast_admin_frame(self, frame_bytes, fps, width, height, cursor_data=None):
+    def broadcast_admin_frame(self, frame_bytes, fps, width, height, cursor_data=None, is_static=False):
         for sess_id, sess in list(self.share_sessions.items()):
             if sess.get("source_id") == "ADMIN_PC":
-                pkt = Protocol.create_share_frame(sess_id, "ADMIN_PC", frame_bytes, fps, width, height, cursor_data=cursor_data)
+                pkt = Protocol.create_share_frame(
+                    sess_id, "ADMIN_PC", frame_bytes, fps, width, height,
+                    is_static=is_static, cursor_data=cursor_data
+                )
                 for tid in list(sess.get("targets", [])):
-                    self.send_to_client(tid, pkt)
+                    self.send_share_frame_to_client(tid, pkt)
 
     def admin_approve_peer_request(self, req_id):
         if req_id in self.pending_peer_requests:

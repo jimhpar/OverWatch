@@ -615,7 +615,13 @@ class ClientWorker(QObject):
         while self.running:
             try:
                 self.status_changed.emit("connecting", f"Connecting to {uri}...")
-                async with websockets.connect(uri, max_size=10_000_000, ping_interval=10) as ws:
+                async with websockets.connect(
+                    uri,
+                    max_size=10_000_000,
+                    compression=None,
+                    ping_interval=20,
+                    ping_timeout=20,
+                ) as ws:
                     self.ws = ws
                     self.status_changed.emit("connected", f"Connected to Master at {self.server_ip}")
                     
@@ -817,6 +823,7 @@ class SharedStreamViewer(QDialog):
         self.normal_geometry = None
         self.cursor_cache = {}
         self.current_remote_cursor = None
+        self._render_scheduled = False
 
         self.setWindowTitle(f"Shared Screen - {self.source_name} (Overwatch)")
 
@@ -930,6 +937,10 @@ class SharedStreamViewer(QDialog):
 
         main_layout.addWidget(self.action_bar, alignment=Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
 
+    def _flush_render(self):
+        self._render_scheduled = False
+        self.render_frame()
+
     def render_frame(self):
         if not self.last_frame_bytes:
             return
@@ -941,7 +952,7 @@ class SharedStreamViewer(QDialog):
                 scaled = pixmap.scaled(
                     vp_size,
                     Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
+                    Qt.TransformationMode.FastTransformation
                 )
                 if not self.remote_control_enabled:
                     draw_cursor_highlight(scaled, getattr(self, "last_metadata", {}).get("cursor"), radius=15)
@@ -952,7 +963,9 @@ class SharedStreamViewer(QDialog):
             self.last_frame_bytes = image_bytes
             self.last_metadata = metadata
             self.last_frame_size = (metadata.get("width", 1920), metadata.get("height", 1080))
-            self.render_frame()
+            if not self._render_scheduled:
+                self._render_scheduled = True
+                QTimer.singleShot(0, self._flush_render)
 
             fps = metadata.get("fps", 0)
             self.stats_lbl.setText(f"{fps:.1f} FPS | Res: {self.last_frame_size[0]}x{self.last_frame_size[1]}")
