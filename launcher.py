@@ -44,29 +44,20 @@ def get_app_dir():
 
 
 def cleanup_installation_residue():
-    """Purges orphaned .pyc, __pycache__, and temporary files from the installation
-    directory to guarantee a completely clean installation/upgrade with no residue."""
+    """Purges only temporary leftover files (.tmp, .bak, tmp_*) from the top-level
+    installation directory. Never touches .pyc/.pyo or lib/ which contain cx_Freeze modules."""
     app_dir = get_app_dir()
     if not os.path.exists(app_dir):
         return
 
     try:
-        for root, dirs, files in os.walk(app_dir, topdown=False):
-            # Clean up __pycache__ folders
-            for d in list(dirs):
-                if d == "__pycache__":
-                    try:
-                        import shutil
-                        shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-                    except Exception:
-                        pass
-            # Clean up stale .pyc, .pyo, .tmp, or old crash dumps
-            for f in files:
-                if f.endswith(('.pyc', '.pyo', '.tmp', '.bak')) or f.startswith('tmp_'):
-                    try:
-                        os.remove(os.path.join(root, f))
-                    except Exception:
-                        pass
+        for f in os.listdir(app_dir):
+            full_path = os.path.join(app_dir, f)
+            if os.path.isfile(full_path) and (f.endswith(('.tmp', '.bak')) or f.startswith('tmp_')):
+                try:
+                    os.remove(full_path)
+                except Exception:
+                    pass
     except Exception:
         pass
 
