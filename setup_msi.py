@@ -7,11 +7,28 @@ Usage:
   python setup_msi.py bdist_msi
 """
 
+import os
 import sys
 from cx_Freeze import setup, Executable
 
+# Collect Visual C++ Redistributable DLLs so client PCs without VC++ Redistributable can load PyQt6
+_vcredist_files = []
+if sys.platform == "win32":
+    _sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    for _dll in (
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_1.dll",
+        "msvcp140_2.dll",
+    ):
+        _p = os.path.join(_sys32, _dll)
+        if os.path.exists(_p):
+            _vcredist_files.append((_p, _dll))
+
 # Include all required data files and packages
 build_exe_options = {
+    "include_msvcr": True,
     "packages": [
         "os", "sys", "json", "asyncio", "socket", "threading", "traceback",
         "PyQt6", "websockets", "mss", "cv2", "pynput", "numpy",
@@ -28,7 +45,7 @@ build_exe_options = {
         "Attention.jpg",
         "LICENSE",
         "logo",
-    ],
+    ] + _vcredist_files,
     "excludes": ["tkinter", "unittest"],
 }
 

@@ -15,6 +15,23 @@ _bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(sys.executable if getattr
 if _bundle_dir not in sys.path:
     sys.path.insert(0, _bundle_dir)
 
+# Ensure Qt6 & VC++ runtime DLL directories are registered before importing PyQt6 (fixes cx_Freeze DLL load failed on client PCs)
+if sys.platform == "win32" and getattr(sys, 'frozen', False):
+    _dll_candidates = [
+        _bundle_dir,
+        os.path.join(_bundle_dir, "lib"),
+        os.path.join(_bundle_dir, "lib", "PyQt6", "Qt6", "bin"),
+        os.path.join(_bundle_dir, "PyQt6", "Qt6", "bin"),
+    ]
+    for _d in _dll_candidates:
+        if os.path.isdir(_d):
+            try:
+                os.add_dll_directory(_d)
+            except Exception:
+                pass
+            if _d not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = _d + os.pathsep + os.environ.get("PATH", "")
+
 
 def get_app_dir():
     """Get the directory where the application is installed/running."""
