@@ -58,10 +58,10 @@ base = "gui" if sys.platform == "win32" else None
 msi_directories = [
     ("ProgramMenuFolder", "TARGETDIR", "."),
     ("DesktopFolder", "TARGETDIR", "."),
-    ("StartupFolder", "TARGETDIR", "."),
 ]
 
-# MSI custom tables for Desktop, Start Menu (Search indexable), and Startup shortcuts
+# MSI custom tables for Desktop and Start Menu (Search indexable) shortcuts
+# Auto-startup is managed via elevated Task Scheduler (OverwatchClientAutoStart) for zero UAC on boot
 msi_data = {
     "Shortcut": [
         (
@@ -81,20 +81,6 @@ msi_data = {
         (
             "ProgramMenuShortcut",
             "ProgramMenuFolder",
-            "Overwatch",
-            "TARGETDIR",
-            "[TARGETDIR]Overwatch.exe",
-            None,
-            "Overwatch LAN Live Screen Monitoring System",
-            None,
-            "InstallIcon",
-            None,
-            None,
-            "TARGETDIR",
-        ),
-        (
-            "StartupShortcut",
-            "StartupFolder",
             "Overwatch",
             "TARGETDIR",
             "[TARGETDIR]Overwatch.exe",

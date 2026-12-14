@@ -2417,20 +2417,128 @@ class EmployeeClientTrayApp(QWidget):
     def enable_auto_startup(self):
         try:
             exe_path = sys.executable if getattr(sys, 'frozen', False) else os.path.abspath(sys.argv[0])
-            if sys.platform == "win32" and winreg:
-                key = winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER, 
-                    r"Software\Microsoft\Windows\CurrentVersion\Run", 
-                    0, 
-                    winreg.KEY_SET_VALUE
-                )
-                cmd = f'"{exe_path}"'
-                winreg.SetValueEx(key, "Overwatch", 0, winreg.REG_SZ, cmd)
+            work_dir = os.path.dirname(exe_path)
+            if sys.platform == "win32":
+                import subprocess
+                import tempfile
+                from xml.sax.saxutils import escape as xml_escape
+
+                is_admin = False
                 try:
-                    winreg.DeleteValue(key, "LANScreenMonitor")
+                    is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
                 except Exception:
                     pass
-                winreg.CloseKey(key)
+
+                task_registered = False
+                if is_admin:
+                    args_xml = ""
+                    if not getattr(sys, 'frozen', False):
+                        args_xml = f"<Arguments>{xml_escape(os.path.abspath(sys.argv[0]))}</Arguments>"
+                        cmd_exe = sys.executable
+                    else:
+                        cmd_exe = exe_path
+
+                    task_xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{xml_escape(cmd_exe)}</Command>
+      {args_xml}
+      <WorkingDirectory>{xml_escape(work_dir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>"""
+                    tmp_xml = os.path.join(tempfile.gettempdir(), "overwatch_autostart_task.xml")
+                    try:
+                        with open(tmp_xml, "w", encoding="utf-16") as f:
+                            f.write(task_xml)
+                        res = subprocess.run(
+                            ["schtasks.exe", "/Create", "/TN", "OverwatchClientAutoStart", "/XML", tmp_xml, "/F"],
+                            capture_output=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        )
+                        if res.returncode == 0:
+                            task_registered = True
+                            print("[Auto-Startup] Registered elevated Logon Scheduled Task (zero UAC on boot).")
+                    finally:
+                        try:
+                            if os.path.exists(tmp_xml):
+                                os.remove(tmp_xml)
+                        except Exception:
+                            pass
+
+                if task_registered:
+                    # Remove legacy non-elevated Run entries and Startup shortcuts so Windows doesn't trigger UAC on boot
+                    if winreg:
+                        try:
+                            key = winreg.OpenKey(
+                                winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                0,
+                                winreg.KEY_SET_VALUE
+                            )
+                            for val_name in ("Overwatch", "LANScreenMonitor"):
+                                try:
+                                    winreg.DeleteValue(key, val_name)
+                                except Exception:
+                                    pass
+                            winreg.CloseKey(key)
+                        except Exception:
+                            pass
+                    for startup_dir in (
+                        os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), r"Microsoft\Windows\Start Menu\Programs\StartUp"),
+                        os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup"),
+                    ):
+                        for lnk_name in ("Overwatch.lnk", "LAN Screen Monitor.lnk"):
+                            lnk_path = os.path.join(startup_dir, lnk_name)
+                            if os.path.exists(lnk_path):
+                                try:
+                                    os.remove(lnk_path)
+                                except Exception:
+                                    pass
+                elif winreg:
+                    # Non-admin fallback: use --no-elevate so startup never spams UAC prompts
+                    key = winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        r"Software\Microsoft\Windows\CurrentVersion\Run",
+                        0,
+                        winreg.KEY_SET_VALUE
+                    )
+                    cmd = f'"{exe_path}" --no-elevate'
+                    winreg.SetValueEx(key, "Overwatch", 0, winreg.REG_SZ, cmd)
+                    try:
+                        winreg.DeleteValue(key, "LANScreenMonitor")
+                    except Exception:
+                        pass
+                    winreg.CloseKey(key)
             elif sys.platform == "darwin":
                 plist_dir = os.path.expanduser("~/Library/LaunchAgents")
                 os.makedirs(plist_dir, exist_ok=True)
@@ -2461,7 +2569,7 @@ class EmployeeClientTrayApp(QWidget):
 def main(instance_controller=None):
     if sys.platform == "win32":
         import ctypes
-        myappid = "blackbox.overwatch.lanmonitor.4_7_0"
+        myappid = "blackbox.overwatch.lanmonitor.4_8_0"
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
     app = QApplication.instance()
