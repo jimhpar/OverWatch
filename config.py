@@ -5,7 +5,9 @@ class Config:
     # Application Branding & Metadata
     APP_NAME = "Overwatch"
     APP_TITLE = "Overwatch - LAN Live Screen Monitor"
-    VERSION = "4.8.0"
+    VERSION = "5.10.1"
+    # Name of the app for the Windows taskbar. Never change it: pins and the icon belong to it
+    WINDOWS_APP_ID = "Blackbox.Overwatch"
     
     # GitHub Repository & Auto-Update Configuration
     GITHUB_REPO = "jimhpar/OverWatch_Lan_Remote"
@@ -15,10 +17,15 @@ class Config:
     # Network Server Configuration
     DEFAULT_HOST = "0.0.0.0"
     DEFAULT_PORT = 8765
+    # Built into every copy, so it does not keep strangers out. Used until an office code is set.
     AUTH_TOKEN = "LAN_GLASS_SECURE_2026"
+    OFFICE_CODE = ""           # Chosen by the admin in Settings
+    ALLOW_OLD_CODE = True      # Also accept AUTH_TOKEN while PCs are being moved to the office code
+    MIN_SECRET_LENGTH = 6      # Shortest office code or admin password
     
     # Master Dashboard Admin Access Password
-    MASTER_ADMIN_PASSWORD = "admin"
+    # Empty until the admin creates one on first run
+    MASTER_ADMIN_PASSWORD = ""
     
     # Settings Persistence Files
     SERVER_SETTINGS_FILE = "server_settings.json"

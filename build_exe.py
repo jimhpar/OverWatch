@@ -31,7 +31,9 @@ def build_executable():
         "--name=Overwatch",
         "--icon=app_icon.ico",
         "--add-data=app_icon.ico;.",
+        "--add-data=app_logo.png;.",
         "--add-data=style.qss;.",
+        "--add-data=glass_ui.py;.",
         "--add-data=config.py;.",
         "--add-data=protocol.py;.",
         "--add-data=master_dashboard.py;.",
@@ -51,6 +53,7 @@ def build_executable():
         "--hidden-import=pynput.keyboard",
         "--hidden-import=master_dashboard",
         "--hidden-import=employee_client",
+        "--hidden-import=glass_ui",
         "--hidden-import=updater",
         "--hidden-import=single_instance",
         "launcher.py"

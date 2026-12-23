@@ -1,8 +1,11 @@
 import sys
 import os
 import time
+import uuid
 import json
 import base64
+import hmac
+import secrets
 import asyncio
 import socket
 import threading
@@ -298,11 +301,12 @@ else:
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QGridLayout, QLabel, QPushButton,
-                             QScrollArea, QFrame, QDialog, QSlider, QComboBox,
-                             QGraphicsDropShadowEffect, QSpinBox, QFormLayout,
+                             QScrollArea, QFrame, QDialog, QSlider,
+                             QSpinBox, QFormLayout, QMenu, QInputDialog,
                              QFileDialog, QMessageBox, QLineEdit, QStackedWidget,
-                             QSizePolicy, QCheckBox)
-from PyQt6.QtGui import QPixmap, QImage, QColor, QIcon, QPainter, QCursor, QDrag, QPen
+                             QSizePolicy)
+from PyQt6.QtGui import (QPixmap, QImage, QColor, QIcon, QPainter, QCursor, QDrag, QPen,
+                         QFont, QKeySequence, QShortcut)
 
 
 def draw_cursor_highlight(pixmap, cursor_info, radius=14):
@@ -324,7 +328,7 @@ def draw_cursor_highlight(pixmap, cursor_info, radius=14):
         painter.end()
     except Exception:
         pass
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QEvent, QMimeData, QTimer
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QEvent, QMimeData, QTimer, QPoint, QPointF, QRectF
 import mss
 
 CURSOR_SHAPE_MAP = {
@@ -344,7 +348,11 @@ CURSOR_SHAPE_MAP = {
 }
 
 from config import Config
-from protocol import Protocol, PacketType
+from glass_ui import (TEXT, TEXT_SOFT, Backdrop, CheckBox, ComboBox, DashboardState, ElidedLabel, PcListPanel,
+                      decode_scaled, fit_rect, icon, icon_pixmap, logo_pixmap, make_button,
+                      paint_font, paint_outline, paint_status_pill, resource_path, restyle,
+                      rounded, set_taskbar_identity, toast)
+from protocol import Protocol, PacketType, screen_point
 from updater import (
     start_silent_daily_update_check,
     manual_check_for_updates,
@@ -398,6 +406,9 @@ def load_server_settings():
         try:
             with open(path, "r") as f:
                 data = json.load(f)
+                Config.OFFICE_CODE = str(data.get("office_code") or "")
+                # Without an office code the built-in one is the only way in
+                Config.ALLOW_OLD_CODE = not Config.OFFICE_CODE or data.get("allow_old_code", True) is not False
                 if data.get("admin_password"):
                     Config.MASTER_ADMIN_PASSWORD = data.get("admin_password")
                 if data.get("quality_preset") in Config.QUALITY_PRESETS:
@@ -415,12 +426,88 @@ def save_server_settings():
         with open(path, "w") as f:
             json.dump({
                 "admin_password": Config.MASTER_ADMIN_PASSWORD,
+                "office_code": Config.OFFICE_CODE,
+                "allow_old_code": Config.ALLOW_OLD_CODE,
                 "quality_preset": Config.DEFAULT_QUALITY_PRESET,
                 "target_fps": Config.DEFAULT_TARGET_FPS,
                 "server_port": Config.DEFAULT_PORT
             }, f, indent=2)
     except Exception as e:
         print(f"[Save Settings Error] {e}")
+
+
+AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_NAME = "OverwatchAdmin"  # The client uses its own entry, named Overwatch
+
+
+def autostart_command():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --role manager --at-login'
+    python = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    launcher = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.py")
+    return f'"{python if os.path.exists(python) else sys.executable}" "{launcher}" --role manager --at-login'
+
+
+def autostart_enabled():
+    """True when this copy of the dashboard opens at Windows sign-in."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY) as key:
+            return winreg.QueryValueEx(key, AUTOSTART_NAME)[0] == autostart_command()
+    except OSError:
+        return False
+
+
+def set_autostart(enabled):
+    """Returns False when Windows refused the change."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, AUTOSTART_NAME)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError as e:
+        print(f"[Startup Error] {e}")
+        return False
+
+
+def same_secret(given, expected):
+    return bool(expected) and hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
+
+def passcode_allowed(passcode):
+    """The office code, or the built-in code while the admin still allows it."""
+    if same_secret(passcode, Config.OFFICE_CODE):
+        return True
+    return (Config.ALLOW_OLD_CODE or not Config.OFFICE_CODE) and same_secret(passcode, Config.AUTH_TOKEN)
+
+
+def admin_password_is_set():
+    """The old default 'admin' counts as no password."""
+    return Config.MASTER_ADMIN_PASSWORD.strip().lower() not in ("", "admin")
+
+
+def new_secret_error(text, what):
+    """Why a new password or office code cannot be used, or an empty string."""
+    if len(text) < Config.MIN_SECRET_LENGTH:
+        return f"The {what} needs at least {Config.MIN_SECRET_LENGTH} characters"
+    if text == Config.AUTH_TOKEN:
+        return f"Choose a different {what}"
+    return ""
+
+
+def new_office_code():
+    """Easy to read aloud and type: no 0/O, 1/I/L."""
+    letters = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+    code = "".join(secrets.choice(letters) for _ in range(8))
+    return f"{code[:4]}-{code[4:]}"
 
 
 class RemoteInputHandler:
@@ -433,11 +520,21 @@ class RemoteInputHandler:
             self.mouse = None
             self.keyboard = None
         self.pressed_keys = set()
+        self.pressed_buttons = set()
+        self.placed = None      # Where the last remote event left the pointer
+        self.local_until = 0.0  # Remote input waits until then
+        self.screen = None  # The captured monitor, set by the screen capturer
 
     def release_all_keys(self):
-        """Release all currently pressed keys to avoid stuck keys."""
+        """Release all currently pressed keys and mouse buttons so nothing stays stuck."""
         if not self.keyboard:
             return
+        for btn in list(self.pressed_buttons):
+            try:
+                self.mouse.release(btn)
+            except Exception:
+                pass
+        self.pressed_buttons.clear()
         for key in list(self.pressed_keys):
             try:
                 self.keyboard.release(key)
@@ -445,23 +542,31 @@ class RemoteInputHandler:
                 pass
         self.pressed_keys.clear()
 
+    def local_user_active(self):
+        """The person at this PC goes first. If the pointer is not where the last remote event
+        left it, they moved it, so remote input waits for a second."""
+        now, here = time.time(), self.mouse.position
+        if self.placed is not None and here != self.placed:
+            self.local_until = now + 1.0
+        self.placed = here
+        return now < self.local_until
+
     def handle_event(self, event_type, params):
         if not PYNPUT_AVAILABLE or not self.mouse or not self.keyboard:
             return
 
+        letting_go = event_type in ("key_release", "release_all") or (
+            event_type == "mouse_click" and not params.get("pressed", True))
+        if self.local_user_active():
+            if letting_go:
+                self.release_all_keys()  # Never leave anything held down
+            return
+
         try:
             if event_type == "mouse_move":
-                norm_x = params.get("x", 0)
-                norm_y = params.get("y", 0)
-                screen_w = params.get("screen_w", 1920)
-                screen_h = params.get("screen_h", 1080)
-                self.mouse.position = (int(norm_x * screen_w), int(norm_y * screen_h))
+                self.mouse.position = screen_point(params, self.screen)
 
             elif event_type == "mouse_click":
-                norm_x = params.get("x", 0)
-                norm_y = params.get("y", 0)
-                screen_w = params.get("screen_w", 1920)
-                screen_h = params.get("screen_h", 1080)
                 button_name = params.get("button", "left")
                 pressed = params.get("pressed", True)
 
@@ -471,19 +576,19 @@ class RemoteInputHandler:
                 elif button_name == "middle":
                     btn = Button.middle
 
-                self.mouse.position = (int(norm_x * screen_w), int(norm_y * screen_h))
+                self.mouse.position = screen_point(params, self.screen)
                 if pressed:
                     self.mouse.press(btn)
+                    self.pressed_buttons.add(btn)
                 else:
                     self.mouse.release(btn)
+                    self.pressed_buttons.discard(btn)
 
             elif event_type == "mouse_scroll":
                 norm_x = params.get("x")
                 norm_y = params.get("y")
                 if norm_x is not None and norm_y is not None:
-                    screen_w = params.get("screen_w", 1920)
-                    screen_h = params.get("screen_h", 1080)
-                    self.mouse.position = (int(norm_x * screen_w), int(norm_y * screen_h))
+                    self.mouse.position = screen_point(params, self.screen)
 
                 dx = params.get("dx", 0)
                 dy = params.get("dy", 0)
@@ -511,6 +616,8 @@ class RemoteInputHandler:
                         self.pressed_keys.discard(key_obj)
         except Exception as e:
             print(f"[Admin InputHandler Error] {e}")
+        finally:
+            self.placed = self.mouse.position
 
     def _parse_key(self, key_str):
         if not key_str:
@@ -607,6 +714,7 @@ class AdminScreenCapturer(threading.Thread):
                 frame_idx += 1
                 if frame_idx % 100 == 0 and len(sct.monitors) > 1:
                     monitor = sct.monitors[1]
+                self.server_thread.admin_input_handler.screen = monitor
 
                 sct_img = sct.grab(monitor)
                 frame_bgra = np.array(sct_img)
@@ -692,6 +800,8 @@ class AdminScreenCapturer(threading.Thread):
 class MasterWebSocketServer(QThread):
     client_connected = pyqtSignal(str, dict)       # client_id, client_info
     client_disconnected = pyqtSignal(str)          # client_id
+    client_refused = pyqtSignal(str, str)          # name, ip
+    client_exited = pyqtSignal(str)                # client_id, a person closed Overwatch there
     frame_received = pyqtSignal(str, bytes, dict)  # client_id, image_bytes, metadata
     log_emitted = pyqtSignal(str)
     share_state_changed = pyqtSignal()
@@ -743,8 +853,9 @@ class MasterWebSocketServer(QThread):
                 await websocket.close()
                 return
 
-            passcode = pkt.get("passcode")
-            if passcode != Config.AUTH_TOKEN:
+            passcode = str(pkt.get("passcode", ""))
+            if not passcode_allowed(passcode):
+                self.client_refused.emit(str(pkt.get("client_name", "Unknown PC")), str(pkt.get("ip_address", "")))
                 await websocket.send(Protocol.create_auth_response(False, "Unauthorized Passcode"))
                 await websocket.close()
                 return
@@ -765,7 +876,9 @@ class MasterWebSocketServer(QThread):
             self.client_info[client_id] = {
                 "name": client_name,
                 "hostname": hostname,
-                "ip": ip_address
+                "ip": ip_address,
+                "passcode": passcode,
+                "old_code": not same_secret(passcode, Config.OFFICE_CODE)
             }
             self.client_connected.emit(client_id, self.client_info[client_id])
             self.log_emitted.emit(f"Client connected: {client_id} ({ip_address})")
@@ -811,15 +924,17 @@ class MasterWebSocketServer(QThread):
                                 for tid in list(sess_data.get("targets", [])):
                                     self.send_share_frame_to_client(tid, share_pkt)
 
+                elif pkt_type == PacketType.CLIENT_EXIT:
+                    self.client_exited.emit(client_id)
+
                 elif pkt_type == PacketType.CLIENT_STOP_SHARE_REQ:
-                    src_id = data.get("client_id", client_id)
-                    self.stop_all_shares_for_source(src_id)
-                    self.notify_source_sharing_status(src_id)
+                    self.stop_all_shares_for_source(client_id)
 
                 elif pkt_type == PacketType.PEER_SHARE_REQ:
                     req_id = f"req_{int(time.time()*1000)}"
-                    req_src = data.get("requester_id", client_id)
-                    req_name = data.get("requester_name", self.client_info.get(client_id, {}).get("name", "User"))
+                    # Use the identity of this connection, so nobody can ask in another person's name
+                    req_src = client_id
+                    req_name = self.client_info.get(client_id, {}).get("name", "User")
                     target_id = data.get("target_id")
                     action_type = data.get("action_type", data.get("mode", "access_screen"))
                     target_name = "👑 Master Admin" if target_id == "ADMIN_PC" else self.client_info.get(target_id, {}).get("name", target_id)
@@ -833,6 +948,7 @@ class MasterWebSocketServer(QThread):
                             "target_name": target_name,
                             "action_type": action_type,
                             "mode": action_type,
+                            "allow_control": data.get("allow_control") is True,
                             "timestamp": time.time()
                         }
                         self.peer_requests_updated.emit()
@@ -848,45 +964,29 @@ class MasterWebSocketServer(QThread):
                             self.send_to_client(target_id, prompt_pkt)
 
                 elif pkt_type == PacketType.PEER_PROMPT_RESP:
+                    # Only the PC that was asked may answer, and only while the request is waiting.
+                    # Who gets access comes from the stored request, never from the reply.
                     req_id = data.get("request_id")
-                    req_src = data.get("requester_id")
-                    target_id = data.get("target_id", client_id)
-                    accepted = data.get("accepted", False)
-                    action_type = data.get("action_type", data.get("mode", "access_screen"))
-                    target_name = self.client_info.get(target_id, {}).get("name", "Target PC")
-                    req_name = self.client_info.get(req_src, {}).get("name", "Requester PC")
+                    req = self.pending_peer_requests.get(req_id)
+                    if not req or req.get("target_id") != client_id:
+                        self.log_emitted.emit(f"Ignored a sharing reply from {client_id}: no matching request")
+                        continue
+                    del self.pending_peer_requests[req_id]
+                    self.peer_requests_updated.emit()
 
-                    if req_id in self.pending_peer_requests:
-                        del self.pending_peer_requests[req_id]
-                        self.peer_requests_updated.emit()
-
-                    if accepted:
-                        if action_type == "share_my_screen":
-                            self.start_share_session(
-                                source_id=req_src,
-                                source_name=f"{req_name}'s Screen",
-                                target_ids=[target_id],
-                                allow_remote=True
-                            )
-                        else:
-                            self.start_share_session(
-                                source_id=target_id,
-                                source_name=target_name,
-                                target_ids=[req_src],
-                                allow_remote=True
-                            )
+                    if data.get("accepted") is True:
+                        self._start_requested_share(req, data.get("allow_control") is True)
                     else:
-                        dec_pkt = Protocol.create_peer_request_declined(target_name, "User declined the request.")
-                        self.send_to_client(req_src, dec_pkt)
+                        dec_pkt = Protocol.create_peer_request_declined(req.get("target_name"), "User declined the request.")
+                        self.send_to_client(req.get("requester_id"), dec_pkt)
 
                 elif pkt_type == PacketType.SHARE_STREAM_INPUT:
-                    sess_id = data.get("session_id")
-                    source_id = data.get("source_id")
-                    event_type = data.get("event_type")
-                    params = data.get("params", {})
-
-                    sess_data = self.share_sessions.get(sess_id)
-                    if sess_data and sess_data.get("allow_remote"):
+                    # Only a PC that this screen is shared with, and only when control was allowed
+                    sess_data = self.share_sessions.get(data.get("session_id"))
+                    if sess_data and sess_data.get("allow_remote") and client_id in sess_data.get("targets", ()):
+                        source_id = sess_data.get("source_id")
+                        event_type = data.get("event_type")
+                        params = data.get("params", {})
                         if source_id == "ADMIN_PC":
                             self.admin_input_handler.handle_event(event_type, params)
                         else:
@@ -898,22 +998,40 @@ class MasterWebSocketServer(QThread):
         except Exception as e:
             self.log_emitted.emit(f"Client connection error ({client_id}): {e}")
         finally:
-            if client_id and client_id in self.active_clients:
-                del self.active_clients[client_id]
-            if client_id and client_id in self.client_info:
-                del self.client_info[client_id]
+            # After a dropped network the PC may be back already on a new connection.
+            # The end of the old connection must not remove the new one.
+            if self.active_clients.get(client_id, websocket) is websocket:
+                if client_id and client_id in self.active_clients:
+                    del self.active_clients[client_id]
+                if client_id and client_id in self.client_info:
+                    del self.client_info[client_id]
 
-            # Clear pending requests related to this client
-            for r_id, r in list(self.pending_peer_requests.items()):
-                if r.get("requester_id") == client_id or r.get("target_id") == client_id:
-                    del self.pending_peer_requests[r_id]
+                # Clear pending requests related to this client
+                for r_id, r in list(self.pending_peer_requests.items()):
+                    if r.get("requester_id") == client_id or r.get("target_id") == client_id:
+                        del self.pending_peer_requests[r_id]
 
-            self.peer_requests_updated.emit()
-            if client_id:
-                self.stop_all_shares_for_client(client_id)
-                self.client_disconnected.emit(client_id)
-                self.log_emitted.emit(f"Client disconnected: {client_id}")
-            self.broadcast_client_list()
+                self.peer_requests_updated.emit()
+                if client_id:
+                    self.stop_all_shares_for_client(client_id)
+                    self.client_disconnected.emit(client_id)
+                    self.log_emitted.emit(f"Client disconnected: {client_id}")
+                self.broadcast_client_list()
+
+    def old_code_clients(self):
+        """Names of connected PCs that still use the built-in code."""
+        return [info.get("name", cid) for cid, info in list(self.client_info.items()) if info.get("old_code")]
+
+    def recheck_codes(self):
+        """After a new office code, find out again who is using it."""
+        for info in list(self.client_info.values()):
+            info["old_code"] = not same_secret(info.get("passcode", ""), Config.OFFICE_CODE)
+
+    def disconnect_old_code_clients(self):
+        for cid, info in list(self.client_info.items()):
+            ws = self.active_clients.get(cid)
+            if info.get("old_code") and ws and self.loop:
+                asyncio.run_coroutine_threadsafe(ws.close(), self.loop)
 
     def broadcast_client_list(self):
         """Dispatch list of all active online clients (including Admin PC) to all connected peers."""
@@ -996,7 +1114,17 @@ class MasterWebSocketServer(QThread):
         self.send_to_client(source_id, pkt)
 
     def start_share_session(self, source_id, source_name, target_ids, allow_remote=True):
-        session_id = f"share_{source_id}_{int(time.time()*1000)}"
+        # A PC sees a screen once: a new share replaces the one it already had
+        for old_id, old in list(self.share_sessions.items()):
+            if old.get("source_id") == source_id:
+                again = old["targets"] & set(target_ids)
+                if again == old["targets"]:
+                    self.stop_share_session(old_id)
+                elif again:
+                    old["targets"] -= again
+                    for tid in again:
+                        self.send_to_client(tid, Protocol.create_share_stop(old_id, source_id))
+        session_id = f"share_{uuid.uuid4().hex}"
         self.share_sessions[session_id] = {
             "source_id": source_id,
             "source_name": source_name,
@@ -1014,6 +1142,8 @@ class MasterWebSocketServer(QThread):
         if session_id in self.share_sessions:
             sess_data = self.share_sessions.pop(session_id)
             source_id = sess_data.get("source_id")
+            if source_id == "ADMIN_PC":
+                self.admin_input_handler.release_all_keys()
             stop_pkt = Protocol.create_share_stop(session_id, source_id)
             for tid in sess_data.get("targets", []):
                 self.send_to_client(tid, stop_pkt)
@@ -1040,11 +1170,9 @@ class MasterWebSocketServer(QThread):
                     self.share_state_changed.emit()
         self.notify_source_sharing_status(client_id)
 
-    def get_active_share_for_source(self, source_id):
-        for sess_id, sess in self.share_sessions.items():
-            if sess.get("source_id") == source_id:
-                return sess_id, sess
-        return None, None
+    def get_shares_for_source(self, source_id):
+        """Every running share of one screen. PCs that asked for access each have their own."""
+        return [s for s in list(self.share_sessions.values()) if s.get("source_id") == source_id]
 
     def has_active_admin_share(self):
         return any(s.get("source_id") == "ADMIN_PC" for s in self.share_sessions.values())
@@ -1059,50 +1187,42 @@ class MasterWebSocketServer(QThread):
                 for tid in list(sess.get("targets", [])):
                     self.send_share_frame_to_client(tid, pkt)
 
-    def admin_approve_peer_request(self, req_id):
+    def _start_requested_share(self, req, allow_control):
+        """Start what a stored request asked for. allow_control is the answer to an access request;
+        when someone shows their own screen, they already chose it themselves."""
+        target_id = req.get("target_id")
+        requester_id = req.get("requester_id")
+        if req.get("action_type") == "share_my_screen":
+            if target_id == "ADMIN_PC":
+                self.open_stream_requested.emit(requester_id)
+                self.notify_source_sharing_status(requester_id)
+                return
+            self.start_share_session(
+                source_id=requester_id,
+                source_name=f"{req.get('requester_name')}'s Screen",
+                target_ids=[target_id],
+                allow_remote=req.get("allow_control", False)
+            )
+        else:
+            self.start_share_session(
+                source_id=target_id,
+                source_name="👑 Master Admin Screen" if target_id == "ADMIN_PC" else req.get("target_name"),
+                target_ids=[requester_id],
+                allow_remote=allow_control
+            )
+
+    def admin_approve_peer_request(self, req_id, allow_control=False):
         if req_id in self.pending_peer_requests:
             req = self.pending_peer_requests.pop(req_id)
             self.peer_requests_updated.emit()
             target_id = req.get("target_id")
-            requester_id = req.get("requester_id")
-            target_name = req.get("target_name")
-            requester_name = req.get("requester_name", "Requester PC")
-            action_type = req.get("action_type", req.get("mode", "access_screen"))
 
             # Close popup on target client if target is not Admin
             if target_id != "ADMIN_PC":
                 resolved_pkt = Protocol.create_peer_request_resolved(req_id)
                 self.send_to_client(target_id, resolved_pkt)
 
-            # Start share session based on action_type & whether target is ADMIN_PC
-            if target_id == "ADMIN_PC":
-                if action_type == "access_screen":
-                    # Employee requested access to Admin screen
-                    self.start_share_session(
-                        source_id="ADMIN_PC",
-                        source_name="👑 Master Admin Screen",
-                        target_ids=[requester_id],
-                        allow_remote=True
-                    )
-                else:
-                    # Employee sharing own screen to Admin
-                    self.open_stream_requested.emit(requester_id)
-                    self.notify_source_sharing_status(requester_id)
-            else:
-                if action_type == "share_my_screen":
-                    self.start_share_session(
-                        source_id=requester_id,
-                        source_name=f"{requester_name}'s Screen",
-                        target_ids=[target_id],
-                        allow_remote=True
-                    )
-                else:
-                    self.start_share_session(
-                        source_id=target_id,
-                        source_name=target_name,
-                        target_ids=[requester_id],
-                        allow_remote=True
-                    )
+            self._start_requested_share(req, allow_control)
 
     def admin_reject_peer_request(self, req_id):
         if req_id in self.pending_peer_requests:
@@ -1127,9 +1247,12 @@ class MasterWebSocketServer(QThread):
 # --- STREAM CARD WIDGET ---
 
 class StreamCard(QFrame):
+    """One PC: sharp live picture on top, name and actions below."""
+    FOOTER = 54
+
+    selected = pyqtSignal(str)                # client_id
     expand_requested = pyqtSignal(str)        # client_id
-    share_requested = pyqtSignal(str)         # client_id
-    remote_control_toggled = pyqtSignal(str)  # client_id
+    menu_requested = pyqtSignal(str, object)  # client_id, global position
     swap_requested = pyqtSignal(str, str)     # source_id, target_id
 
     def __init__(self, client_id, info, parent=None):
@@ -1138,197 +1261,357 @@ class StreamCard(QFrame):
         self.info = info
         self.last_frame_bytes = None
         self.last_metadata = {}
-        self.status = "active"
+        self.pixmap = QPixmap()
+        self.status = "waiting"
+        self.offline_reason = ""
         self.is_sharing = False
+        self.is_selected = False
+        self.group = ""
+        self._last_decode = 0.0
+        self._press_pos = None
 
-        self.setObjectName("StreamCard")
-        self.setMinimumSize(320, 240)
-
-        # Soft Glow Drop Shadow Effect
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(20)
-        shadow.setColor(QColor(0, 0, 0, 140))
-        shadow.setOffset(0, 4)
-        self.setGraphicsEffect(shadow)
-        
         self.setAcceptDrops(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.customContextMenuRequested.connect(
+            lambda pos: self.menu_requested.emit(self.client_id, self.mapToGlobal(pos)))
 
-        self.init_ui()
+        self.more_btn = make_button(icon_name="more", kind="CardButton", tooltip="More actions", parent=self)
+        self.more_btn.clicked.connect(lambda: self.menu_requested.emit(
+            self.client_id, self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft())))
+        self.open_btn = make_button(icon_name="expand", kind="CardButtonPrimary", tooltip="Open full view",
+                                    icon_color="#1C1A19", parent=self)
+        self.open_btn.clicked.connect(lambda: self.expand_requested.emit(self.client_id))
+        self.set_info(info)
+        self.set_width(232)
 
-    def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+    def set_info(self, info):
+        self.info = info
+        self.setToolTip(f"{info.get('name')}\n{info.get('hostname')} • {info.get('ip')}")
+        self.setAccessibleName(str(info.get("name", "PC")))
+        self.update()
 
-        # 1. Header Bar
-        header = QFrame(self)
-        header.setObjectName("CardHeader")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(12, 8, 12, 8)
+    def set_width(self, width):
+        self.setFixedSize(width, round(width * 9 / 16) + self.FOOTER)
+        self.more_btn.move(width - 40, 10)
+        self.open_btn.move(width - 44, self.height() - 43)
+        if self.last_frame_bytes and self.status != "offline":
+            self._decode()
 
-        # Status Neon Dot
-        self.status_dot = QWidget(self)
-        self.status_dot.setObjectName("StatusDot")
-        self.status_dot.setProperty("status", "active")
-        h_layout.addWidget(self.status_dot)
+    def _picture_rect(self):
+        return QRectF(0, 0, self.width(), self.height() - self.FOOTER)
 
-        # Name & Host info
-        title_vbox = QVBoxLayout()
-        title_vbox.setSpacing(1)
-        self.name_label = QLineEdit(self.info.get("name", "Employee PC"), self)
-        self.name_label.setObjectName("ClientNameLabel")
-        self.name_label.setStyleSheet("background: transparent; border: none; color: #F8FAFC; font-weight: bold;")
-        self.ip_label = QLabel(f"{self.info.get('hostname')} • {self.info.get('ip')}", self)
-        self.ip_label.setObjectName("ClientIPLabel")
-        title_vbox.addWidget(self.name_label)
-        title_vbox.addWidget(self.ip_label)
-
-        h_layout.addLayout(title_vbox)
-        h_layout.addStretch()
-
-        # Share Action Button
-        self.share_btn = QPushButton("↗ Share", self)
-        self.share_btn.setObjectName("ShareButton")
-        self.share_btn.setProperty("class", "GlassButton")
-        self.share_btn.setStyleSheet("background-color: rgba(0, 243, 255, 0.15); border: 1px solid rgba(0, 243, 255, 0.4); color: #00F3FF; font-weight: 600; padding: 4px 8px; border-radius: 6px;")
-        self.share_btn.clicked.connect(lambda: self.share_requested.emit(self.client_id))
-        h_layout.addWidget(self.share_btn)
-
-        # Expand Action Button
-        self.expand_btn = QPushButton("Expand", self)
-        self.expand_btn.setObjectName("ExpandButton")
-        self.expand_btn.setProperty("class", "GlassButton")
-        self.expand_btn.clicked.connect(lambda: self.expand_requested.emit(self.client_id))
-        h_layout.addWidget(self.expand_btn)
-
-        layout.addWidget(header)
-
-        # 2. Live Video Viewport Container
-        self.viewport = QLabel(self)
-        self.viewport.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.viewport.setStyleSheet("background-color: rgba(15, 23, 42, 0.5); border-bottom-left-radius: 15px; border-bottom-right-radius: 15px;")
-        self.viewport.setText("Awaiting stream feed...")
-        layout.addWidget(self.viewport, stretch=1)
-
-        # Overlay Stats Badge (FPS & Latency)
-        self.stats_badge = QLabel("0 FPS | static", self.viewport)
-        self.stats_badge.setObjectName("StatsOverlay")
-        self.stats_badge.move(12, 12)
-        self.stats_badge.show()
+    def _decode(self):
+        self._last_decode = time.monotonic()
+        pixmap = decode_scaled(self.last_frame_bytes, self._picture_rect(), self.devicePixelRatioF())
+        if not pixmap.isNull():
+            draw_cursor_highlight(pixmap, self.last_metadata.get("cursor"),
+                                  radius=int(8 * self.devicePixelRatioF()))
+            self.pixmap = pixmap
+        self.update()
 
     def set_share_active(self, active):
-        self.is_sharing = active
-        if active:
-            self.share_btn.setText("↗ Sharing")
-            self.share_btn.setStyleSheet("background-color: rgba(16, 185, 129, 0.3); border: 1px solid #10B981; color: #10B981; font-weight: 700; padding: 4px 8px; border-radius: 6px;")
-        else:
-            self.share_btn.setText("↗ Share")
-            self.share_btn.setStyleSheet("background-color: rgba(0, 243, 255, 0.15); border: 1px solid rgba(0, 243, 255, 0.4); color: #00F3FF; font-weight: 600; padding: 4px 8px; border-radius: 6px;")
+        if active != self.is_sharing:
+            self.is_sharing = active
+            self.update()
+
+    def set_selected(self, active):
+        if active != self.is_selected:
+            self.is_selected = active
+            self.update()
 
     def update_frame(self, image_bytes, metadata):
         self.last_frame_bytes = image_bytes
         self.last_metadata = metadata
-
-        w = metadata.get("width", 1920)
-        h = metadata.get("height", 1080)
-        if h > w:
-            self.setMinimumSize(240, 360)
-        else:
-            self.setMinimumSize(320, 240)
-
-        # Convert JPEG bytes to QPixmap
-        image = QImage()
-        if image.loadFromData(image_bytes):
-            pixmap = QPixmap.fromImage(image)
-            scaled = pixmap.scaled(
-                self.viewport.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation
-            )
-            draw_cursor_highlight(scaled, metadata.get("cursor"), radius=8)
-            self.viewport.setPixmap(scaled)
-
-        fps = metadata.get("fps", 0)
-        is_static = metadata.get("is_static", False)
-        status_text = "Idle" if is_static else "Active"
-        
-        self.stats_badge.setText(f"{fps:.1f} FPS | {status_text}")
-        self.stats_badge.adjustSize()
-
-        new_status = "idle" if is_static else "active"
-        if self.status != new_status:
-            self.status = new_status
-            self.status_dot.setProperty("status", new_status)
-            self.status_dot.style().unpolish(self.status_dot)
-            self.status_dot.style().polish(self.status_dot)
+        self.status = "idle" if metadata.get("is_static", False) else "active"
+        # Cards that are scrolled away or filtered out only need a slow refresh
+        if not self.visibleRegion().isEmpty() or time.monotonic() - self._last_decode > 2:
+            self._decode()
 
     def set_active(self):
-        self.status = "active"
-        self.status_dot.setProperty("status", "active")
-        self.status_dot.style().unpolish(self.status_dot)
-        self.status_dot.style().polish(self.status_dot)
-        self.stats_badge.setText("0 FPS | Active")
-        if not self.last_frame_bytes:
-            self.viewport.setText("Waiting for stream...")
+        self.status = "active" if self.last_frame_bytes else "waiting"
+        self.update()
 
-    def set_offline(self):
+    def offline_note(self):
+        """Short reason beside the word Offline."""
+        if self.status != "offline":
+            return ""
+        return {"closed": " · Closed", "lost": " · Lost connection"}.get(self.offline_reason, "")
+
+    def set_offline(self, reason="lost"):
+        """reason: 'closed' when a person exited Overwatch, 'lost' when the connection ended."""
         self.status = "offline"
-        self.status_dot.setProperty("status", "offline")
-        self.status_dot.style().unpolish(self.status_dot)
-        self.status_dot.style().polish(self.status_dot)
-        self.viewport.setText("CLIENT OFFLINE")
-        self.stats_badge.setText("0 FPS | Offline")
+        self.offline_reason = reason
+        self.last_frame_bytes = None
+        self.pixmap = QPixmap()
+        self.update()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.last_frame_bytes:
-            self.update_frame(self.last_frame_bytes, self.last_metadata)
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        shape = rounded(self.rect(), 16)
+        painter.save()
+        painter.setClipPath(shape)
+        painter.fillRect(self.rect(), QColor(28, 25, 23, 150))
+        picture = self._picture_rect()
+        painter.fillRect(picture, QColor(18, 16, 15, 190))
+        if not self.pixmap.isNull():
+            painter.drawPixmap(fit_rect(self.pixmap.size(), picture), self.pixmap, QRectF(self.pixmap.rect()))
+        else:
+            size = 34
+            painter.drawPixmap(QPointF(picture.center().x() - size / 2, picture.center().y() - size / 2),
+                               icon_pixmap("monitor", "#A8A29E", size))
+        painter.restore()
+
+        paint_status_pill(painter, 10, 11, self.status, " · Sharing" if self.is_sharing else self.offline_note())
+
+        top = picture.bottom()
+        width = self.width() - 66
+        paint_font(painter, 14, QFont.Weight.DemiBold)
+        painter.setPen(QColor(TEXT))
+        painter.drawText(QRectF(14, top + 7, width, 21), Qt.AlignmentFlag.AlignVCenter,
+                         painter.fontMetrics().elidedText(str(self.info.get("name", "PC")),
+                                                          Qt.TextElideMode.ElideRight, width))
+        detail = self.group or str(self.info.get("ip", ""))
+        paint_font(painter, 12)
+        painter.setPen(QColor(TEXT_SOFT))
+        painter.drawText(QRectF(14, top + 27, width, 18), Qt.AlignmentFlag.AlignVCenter,
+                         painter.fontMetrics().elidedText(detail, Qt.TextElideMode.ElideRight, width))
+
+        if self.is_selected or self.hasFocus():
+            paint_outline(painter, self.rect(), 16, "#FFFFFF", 2)
+        else:
+            paint_outline(painter, self.rect(), 16, QColor(255, 255, 255, 90 if self.underMouse() else 45))
+
+    def enterEvent(self, event):
+        self.update()
+
+    def leaveEvent(self, event):
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.expand_requested.emit(self.client_id)
+        elif event.key() == Qt.Key.Key_Space:
+            self.selected.emit(self.client_id)
+        else:
+            super().keyPressEvent(event)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            self.drag_start_position = event.position()
-        super().mousePressEvent(event)
+            self._press_pos = event.position()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._press_pos is not None:
+            self._press_pos = None
+            self.selected.emit(self.client_id)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = None
+            self.expand_requested.emit(self.client_id)
 
     def mouseMoveEvent(self, event):
-        if not (event.buttons() & Qt.MouseButton.LeftButton):
+        if not (event.buttons() & Qt.MouseButton.LeftButton) or self._press_pos is None:
             return
-        if not hasattr(self, 'drag_start_position'):
+        if (event.position() - self._press_pos).manhattanLength() < QApplication.startDragDistance():
             return
-        distance = (event.position() - self.drag_start_position).manhattanLength()
-        if distance < QApplication.startDragDistance():
-            return
+        self._press_pos = None
 
         drag = QDrag(self)
         mime_data = QMimeData()
         mime_data.setText(self.client_id)
         drag.setMimeData(mime_data)
-        
         pixmap = self.grab()
-        drag.setPixmap(pixmap.scaled(pixmap.width() // 2, pixmap.height() // 2, Qt.AspectRatioMode.KeepAspectRatio))
-        drag.setHotSpot(event.position().toPoint() // 2)
-        
+        drag.setPixmap(pixmap.scaled(pixmap.width() // 2, pixmap.height() // 2,
+                                     Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation))
+        drag.setHotSpot(event.position().toPoint() / 2)
         drag.exec(Qt.DropAction.MoveAction)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasText() and event.mimeData().text() != self.client_id:
             event.acceptProposedAction()
-        else:
-            event.ignore()
 
     def dragMoveEvent(self, event):
         if event.mimeData().hasText() and event.mimeData().text() != self.client_id:
             event.acceptProposedAction()
-        else:
-            event.ignore()
 
     def dropEvent(self, event):
         source_id = event.mimeData().text()
-        if source_id != self.client_id:
-            self.swap_requested.emit(source_id, self.client_id)
+        if source_id and source_id != self.client_id:
             event.acceptProposedAction()
+            # Let the drag finish before the cards are moved around
+            QTimer.singleShot(0, lambda: self.swap_requested.emit(source_id, self.client_id))
 
 
-# --- SINGLE VIEW FULLSCREEN MODAL WITH REMOTE CONTROL ---
+# --- LARGE VIEW OF THE SELECTED PC ---
+
+class FocusView(QFrame):
+    """The big picture on the home screen. The live screen is never cropped or blurred."""
+    control_requested = pyqtSignal(str)
+    expand_requested = pyqtSignal(str)
+    menu_requested = pyqtSignal(str, object)
+    step_requested = pyqtSignal(int)          # -1 previous, +1 next
+
+    SIDE = 268
+
+    def __init__(self, server_address, parent=None):
+        super().__init__(parent)
+        self.card = None
+        self.pixmap = QPixmap()
+        self._ambient = QPixmap()
+        self._ambient_time = 0.0
+        self.setMinimumHeight(230)
+
+        self.side = QWidget(self)
+        layout = QVBoxLayout(self.side)
+        layout.setContentsMargins(24, 58, 8, 22)
+        layout.setSpacing(6)
+        layout.addStretch()
+        self.name_lbl = QLabel(self.side)
+        self.name_lbl.setObjectName("HeroTitle")
+        self.name_lbl.setWordWrap(True)
+        self.name_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.name_lbl)
+        self.detail_lbl = QLabel(self.side)
+        self.detail_lbl.setObjectName("SoftText")
+        self.detail_lbl.setWordWrap(True)
+        self.detail_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.detail_lbl)
+        layout.addSpacing(10)
+
+        self.control_btn = make_button("Control", "control", "GlassButtonPrimary",
+                                       "Open this PC with mouse and keyboard control", parent=self.side)
+        self.control_btn.clicked.connect(lambda: self.card and self.control_requested.emit(self.card.client_id))
+        self.open_btn = make_button("Open", "expand", tooltip="Open full view", parent=self.side)
+        self.open_btn.clicked.connect(lambda: self.card and self.expand_requested.emit(self.card.client_id))
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addWidget(self.control_btn)
+        buttons.addWidget(self.open_btn)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+
+        self.prev_btn = make_button(icon_name="left", kind="RoundButton", tooltip="Previous PC", parent=self.side)
+        self.prev_btn.clicked.connect(lambda: self.step_requested.emit(-1))
+        self.next_btn = make_button(icon_name="right", kind="RoundButton", tooltip="Next PC", parent=self.side)
+        self.next_btn.clicked.connect(lambda: self.step_requested.emit(1))
+        self.more_btn = make_button(icon_name="more", kind="RoundButton", tooltip="More actions", parent=self.side)
+        self.more_btn.clicked.connect(lambda: self.card and self.menu_requested.emit(
+            self.card.client_id, self.more_btn.mapToGlobal(self.more_btn.rect().bottomLeft())))
+        steps = QHBoxLayout()
+        steps.setSpacing(8)
+        steps.addWidget(self.prev_btn)
+        steps.addWidget(self.next_btn)
+        steps.addWidget(self.more_btn)
+        steps.addStretch()
+        layout.addSpacing(4)
+        layout.addLayout(steps)
+
+        self.empty_lbl = QLabel(
+            "<div style='font-size:24px; font-weight:600;'>No PCs connected yet</div>"
+            "<div style='font-size:14px; color:#D9D5D3; line-height:150%; margin-top:12px;'>"
+            "1. Open Overwatch on an employee's PC and choose Client Mode.<br>"
+            f"2. When it asks for the server IP, type <b style='color:#FFFFFF;'>{server_address}</b>.<br>"
+            "3. The PC appears here by itself.</div>", self)
+        self.empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.set_card(None)
+
+    def set_card(self, card):
+        self.card = card
+        self.pixmap = QPixmap()
+        self._ambient = QPixmap()
+        self._ambient_time = 0.0
+        self.side.setVisible(card is not None)
+        self.empty_lbl.setVisible(card is None)
+        self.refresh()
+
+    def refresh(self):
+        """Update the text, buttons and picture from the selected card."""
+        if self.card:
+            info = self.card.info
+            online = self.card.status != "offline"
+            self.name_lbl.setText(str(info.get("name", "PC")))
+            self.detail_lbl.setText("\n".join(filter(None, (
+                self.card.group, str(info.get("hostname", "")), str(info.get("ip", ""))))))
+            self.control_btn.setEnabled(online)
+            self.open_btn.setEnabled(online)
+            if online and self.card.last_frame_bytes:
+                self._decode()
+            else:
+                self.pixmap = QPixmap()
+                self._ambient = QPixmap()
+        self.update()
+
+    def update_frame(self):
+        if self.isVisible():
+            self._decode()
+            self.update()
+
+    def _picture_area(self):
+        return QRectF(self.rect()).adjusted(self.SIDE, 12, -12, -12)
+
+    def _decode(self):
+        ratio = self.devicePixelRatioF()
+        pixmap = decode_scaled(self.card.last_frame_bytes, self._picture_area(), ratio)
+        if pixmap.isNull():
+            return
+        now = time.monotonic()
+        if self._ambient.isNull() or now - self._ambient_time > 2:
+            smooth = Qt.TransformationMode.SmoothTransformation
+            ignore = Qt.AspectRatioMode.IgnoreAspectRatio
+            self._ambient = pixmap.scaled(12, 7, ignore, smooth).scaled(240, 135, ignore, smooth)
+            self._ambient_time = now
+        draw_cursor_highlight(pixmap, self.card.last_metadata.get("cursor"), radius=int(13 * ratio))
+        self.pixmap = pixmap
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.side.setGeometry(0, 0, self.SIDE, self.height())
+        self.empty_lbl.setGeometry(self.rect())
+        if self.card and self.card.last_frame_bytes:
+            self._decode()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.card and self.card.status != "offline" and self._picture_area().contains(event.position()):
+            self.expand_requested.emit(self.card.client_id)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        painter.save()
+        painter.setClipPath(rounded(self.rect(), 20))
+        painter.fillRect(self.rect(), QColor(28, 25, 23, 150))
+        if not self._ambient.isNull():
+            painter.drawPixmap(self.rect(), self._ambient)
+            painter.fillRect(self.rect(), QColor(22, 19, 17, 165))
+        painter.restore()
+
+        if self.card:
+            area = self._picture_area()
+            if not self.pixmap.isNull():
+                target = fit_rect(self.pixmap.size(), area)
+                target.moveRight(area.right())
+                painter.save()
+                painter.setClipPath(rounded(target, 12))
+                painter.drawPixmap(target, self.pixmap, QRectF(self.pixmap.rect()))
+                painter.restore()
+            else:
+                painter.drawPixmap(QPointF(area.center().x() - 32, area.center().y() - 52),
+                                   icon_pixmap("monitor", "#A8A29E", 64))
+                paint_font(painter, 15)
+                painter.setPen(QColor(TEXT_SOFT))
+                text = {"closed": "Overwatch was closed on this PC", "lost": "The connection to this PC was lost"}.get(
+                    self.card.offline_reason, "This PC is offline") if self.card.status == "offline" else "Waiting for the first picture..."
+                painter.drawText(QRectF(area.x(), area.center().y() + 20, area.width(), 26),
+                                 Qt.AlignmentFlag.AlignCenter, text)
+            fps = self.card.last_metadata.get("fps", 0)
+            extra = f" · {fps:.0f} FPS" if self.card.status in ("active", "idle") else ""
+            paint_status_pill(painter, 22, 20, self.card.status, extra)
+        paint_outline(painter, self.rect(), 20, QColor(255, 255, 255, 45))
+
 
 class SingleStreamModal(QDialog):
     def __init__(self, client_id, info, server_thread, parent=None):
@@ -1343,6 +1626,7 @@ class SingleStreamModal(QDialog):
         self.normal_geometry = None
         self.cursor_cache = {}
         self.current_remote_cursor = None
+        self.chosen_quality = None
         self.kb_hook = WindowsKeyboardHook(self._on_hook_key_event) if WindowsKeyboardHook else None
 
         self.setWindowTitle(f"Live Stream - {self.info.get('name')} ({self.info.get('ip')})")
@@ -1357,12 +1641,11 @@ class SingleStreamModal(QDialog):
         else:
             self.resize(1280, 720)
 
-        self.setStyleSheet("background-color: #0F172A;")
-
         bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
         icon_path = os.path.join(bundle_dir, "app_icon.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
+        set_taskbar_identity(self)
 
         self.init_ui()
 
@@ -1392,121 +1675,100 @@ class SingleStreamModal(QDialog):
         super().changeEvent(event)
 
     def init_ui(self):
+        self.setObjectName("StreamWindow")
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
         # Main Stream Viewport
         self.viewport = QLabel(self)
+        self.viewport.setObjectName("StreamViewport")
         self.viewport.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.viewport.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.viewport.setMinimumSize(320, 180)
-        self.viewport.setText("Loading high-res stream...")
+        self.viewport.setText("Waiting for the first picture...")
         self.viewport.setMouseTracking(True)
         self.viewport.installEventFilter(self)
         main_layout.addWidget(self.viewport, stretch=1)
 
-        # Floating Glass Action Bar
+        # Action Bar
         self.action_bar = QFrame(self)
         self.action_bar.setObjectName("FloatingActionBar")
         bar_layout = QHBoxLayout(self.action_bar)
-        bar_layout.setContentsMargins(16, 6, 16, 6)
-        bar_layout.setSpacing(14)
+        bar_layout.setContentsMargins(18, 9, 14, 9)
+        bar_layout.setSpacing(10)
 
-        # Client info label
-        self.title_lbl = QLabel(f"🖥️ {self.info.get('name')} ({self.info.get('ip')})", self)
-        self.title_lbl.setStyleSheet("font-weight: 700; color: #FFFFFF; font-size: 14px;")
-        bar_layout.addWidget(self.title_lbl)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        self.title_lbl = ElidedLabel(str(self.info.get("name", "PC")), self)
+        self.title_lbl.setObjectName("PanelTitle")
+        names.addWidget(self.title_lbl)
+        self.stats_lbl = QLabel(str(self.info.get("ip", "")), self)
+        self.stats_lbl.setObjectName("SmallText")
+        names.addWidget(self.stats_lbl)
+        bar_layout.addLayout(names, stretch=1)
 
-        # Stats readout
-        self.stats_lbl = QLabel("0 FPS | Latency: 12ms", self)
-        self.stats_lbl.setStyleSheet("color: #00F3FF; font-weight: 600;")
-        bar_layout.addWidget(self.stats_lbl)
-
-        bar_layout.addStretch()
-
-        # Quality quick toggle
-        bar_layout.addWidget(QLabel("Quality:", self))
-        self.combo_quality = QComboBox(self)
-        self.combo_quality.addItems(["Low", "Medium", "High"])
-        self.combo_quality.setCurrentText(Config.DEFAULT_QUALITY_PRESET)
-        self.combo_quality.currentTextChanged.connect(self.on_quality_changed)
-        bar_layout.addWidget(self.combo_quality)
+        # Android Navigation Controls, shown for Android devices only
+        self.nav_frame = QFrame(self)
+        nav_layout = QHBoxLayout(self.nav_frame)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(6)
+        for icon_name, tip, action in (("back", "Android Back (Esc)", "back"),
+                                       ("circle", "Android Home (Home key)", "home"),
+                                       ("square", "Android Recent apps (F2)", "recents"),
+                                       ("down", "Pull down Android notifications", "notifications")):
+            button = make_button(icon_name=icon_name, kind="RoundButton", tooltip=tip, parent=self)
+            button.clicked.connect(lambda _checked, a=action: self.send_global_action(a))
+            nav_layout.addWidget(button)
+        self.nav_frame.setVisible("android" in str(self.info.get("hostname", "")).lower())
+        bar_layout.addWidget(self.nav_frame)
 
         # Remote Control Toggle Button
-        self.rc_btn = QPushButton("🎮 Remote Control: OFF", self)
-        self.rc_btn.setProperty("class", "GlassButton")
+        self.rc_btn = make_button("Take control", "control", "GlassButtonPrimary",
+                                  "Use this PC with your mouse and keyboard", parent=self)
         self.rc_btn.setCheckable(True)
         self.rc_btn.clicked.connect(self.toggle_remote_control)
         bar_layout.addWidget(self.rc_btn)
 
-        # Android Navigation Controls (Back, Home, Recents, Notifications)
-        self.nav_frame = QFrame(self)
-        self.nav_frame.setObjectName("AndroidNavFrame")
-        nav_layout = QHBoxLayout(self.nav_frame)
-        nav_layout.setContentsMargins(4, 2, 4, 2)
-        nav_layout.setSpacing(6)
-
-        self.btn_back = QPushButton("◀ Back", self)
-        self.btn_back.setToolTip("Android Back (Esc)")
-        self.btn_back.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px; padding: 4px 10px; color: #FFF; font-weight: bold;")
-        self.btn_back.clicked.connect(lambda: self.send_global_action("back"))
-        nav_layout.addWidget(self.btn_back)
-
-        self.btn_home = QPushButton("⌂ Home", self)
-        self.btn_home.setToolTip("Android Home (Win/Home)")
-        self.btn_home.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px; padding: 4px 10px; color: #FFF; font-weight: bold;")
-        self.btn_home.clicked.connect(lambda: self.send_global_action("home"))
-        nav_layout.addWidget(self.btn_home)
-
-        self.btn_recents = QPushButton("▢ Recents", self)
-        self.btn_recents.setToolTip("Android Recents / Multitasking (F2)")
-        self.btn_recents.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px; padding: 4px 10px; color: #FFF; font-weight: bold;")
-        self.btn_recents.clicked.connect(lambda: self.send_global_action("recents"))
-        nav_layout.addWidget(self.btn_recents)
-
-        self.btn_notif = QPushButton("🔔 Shade", self)
-        self.btn_notif.setToolTip("Pull Down Notifications Shade")
-        self.btn_notif.setStyleSheet("background-color: rgba(255, 255, 255, 0.12); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 6px; padding: 4px 10px; color: #FFF; font-weight: bold;")
-        self.btn_notif.clicked.connect(lambda: self.send_global_action("notifications"))
-        nav_layout.addWidget(self.btn_notif)
-
-        bar_layout.addWidget(self.nav_frame)
-
-        # Share Screen Button
-        self.share_btn = QPushButton("↗ Share Screen", self)
-        self.share_btn.setProperty("class", "GlassButton")
-        self.share_btn.setStyleSheet("background-color: rgba(0, 243, 255, 0.2); border: 1px solid #00F3FF; color: #00F3FF; font-weight: 600;")
-        self.share_btn.clicked.connect(self.open_share_dialog)
-        bar_layout.addWidget(self.share_btn)
-
-        # Alert User Button
-        self.alert_btn = QPushButton("🚨 Alert This User", self)
-        self.alert_btn.setProperty("class", "GlassButton")
-        self.alert_btn.clicked.connect(self.alert_this_user)
-        bar_layout.addWidget(self.alert_btn)
-
-        # Screenshot Button
-        self.shot_btn = QPushButton("📸 Screenshot", self)
-        self.shot_btn.setProperty("class", "GlassButton")
-        self.shot_btn.clicked.connect(self.take_screenshot)
-        bar_layout.addWidget(self.shot_btn)
-
         # Fullscreen Toggle Button
-        self.fs_btn = QPushButton("🖵 Fullscreen", self)
-        self.fs_btn.setProperty("class", "GlassButton")
+        self.fs_btn = make_button("Full screen", "expand", tooltip="Fill the whole screen", parent=self)
         self.fs_btn.setCheckable(True)
         self.fs_btn.clicked.connect(self.toggle_fullscreen)
         bar_layout.addWidget(self.fs_btn)
 
-        # Close Modal Button
-        self.close_btn = QPushButton("❌ Close", self)
-        self.close_btn.setProperty("class", "GlassButtonPrimary")
+        # Everything used less often
+        self.more_btn = make_button(icon_name="more", kind="RoundButton",
+                                    tooltip="Share, alert, screenshot, quality", parent=self)
+        self.more_btn.clicked.connect(self.show_more_menu)
+        bar_layout.addWidget(self.more_btn)
+
+        self.close_btn = make_button(icon_name="close", kind="RoundButton", tooltip="Close", parent=self)
         self.close_btn.clicked.connect(self.close)
         bar_layout.addWidget(self.close_btn)
 
-        # Position Floating Bar over bottom of viewport
-        main_layout.addWidget(self.action_bar, alignment=Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom)
+        # Keys must reach the remote PC, not the buttons
+        for button in self.action_bar.findChildren(QPushButton):
+            button.setAutoDefault(False)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        main_layout.addWidget(self.action_bar)
+
+    def show_more_menu(self):
+        menu = QMenu(self)
+        menu.addAction(icon("share"), "Share this screen...", self.open_share_dialog)
+        menu.addAction(icon("alert"), "Alert this user", self.alert_this_user)
+        menu.addAction(icon("camera"), "Save screenshot...", self.take_screenshot)
+        menu.addSeparator()
+        quality = menu.addMenu(icon("bandwidth"), "Picture quality")
+        for preset in Config.QUALITY_PRESETS:
+            action = quality.addAction(preset, lambda p=preset: self.on_quality_changed(p))
+            action.setCheckable(True)
+            action.setChecked(self.chosen_quality == preset)
+        android = menu.addAction("Show Android buttons")
+        android.setCheckable(True)
+        android.setChecked(self.nav_frame.isVisible())
+        android.toggled.connect(self.nav_frame.setVisible)
+        menu.exec(self.more_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)))
 
     def send_global_action(self, action_name):
         pkt = Protocol.create_remote_input_packet("global_action", {"action": action_name})
@@ -1541,7 +1803,7 @@ class SingleStreamModal(QDialog):
             self.render_frame()
 
             fps = metadata.get("fps", 0)
-            self.stats_lbl.setText(f"{fps:.1f} FPS | Res: {self.last_frame_size[0]}x{self.last_frame_size[1]}")
+            self.stats_lbl.setText(f"{self.info.get('ip')} · {fps:.0f} FPS · {self.last_frame_size[0]}x{self.last_frame_size[1]}")
 
             # Update remote cursor for typing, resizing, busy/wait, Photoshop / design tools
             cursor_info = metadata.get("cursor")
@@ -1578,15 +1840,16 @@ class SingleStreamModal(QDialog):
         self.render_frame()
 
     def on_quality_changed(self, preset):
-        fps = 60 if preset == "High" else (30 if preset == "Medium" else 15)
-        pkt = Protocol.create_quality_update(preset_name=preset, target_fps=fps)
+        self.chosen_quality = preset
+        # Picture quality only. The FPS limit from Bandwidth stays as it is.
+        pkt = Protocol.create_quality_update(preset_name=preset, target_fps=None)
         self.server_thread.send_to_client(self.client_id, pkt)
 
     def toggle_remote_control(self, checked):
         self.remote_control_enabled = checked
         if checked:
-            self.rc_btn.setText("🎮 Remote Control: ON")
-            self.rc_btn.setStyleSheet("background-color: rgba(16, 185, 129, 0.3); border: 1px solid #10B981; color: #10B981;")
+            self.rc_btn.setText("Stop control")
+            restyle(self.rc_btn, on="true")
             self.viewport.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self.viewport.setFocus()
             if self.current_remote_cursor:
@@ -1595,8 +1858,8 @@ class SingleStreamModal(QDialog):
                 self.kb_hook.set_target_hwnd(int(self.winId()))
                 self.kb_hook.install()
         else:
-            self.rc_btn.setText("🎮 Remote Control: OFF")
-            self.rc_btn.setStyleSheet("")
+            self.rc_btn.setText("Take control")
+            restyle(self.rc_btn, on="false")
             self.viewport.setCursor(Qt.CursorShape.ArrowCursor)
             self.viewport.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             if self.kb_hook:
@@ -1608,7 +1871,7 @@ class SingleStreamModal(QDialog):
     def alert_this_user(self):
         pkt = Protocol.create_alert_packet(image_b64=get_attention_image_b64())
         self.server_thread.send_to_client(self.client_id, pkt)
-        QMessageBox.information(self, "Alert Sent", f"Attention alert popup sent to {self.info.get('name', 'User')}.")
+        toast(self, f"Alert sent to {self.info.get('name', 'User')}")
 
     ping_alert = alert_this_user
 
@@ -1620,13 +1883,14 @@ class SingleStreamModal(QDialog):
         )
         if file_path:
             self.viewport.pixmap().save(file_path)
-            QMessageBox.information(self, "Saved", f"Screenshot saved to:\n{file_path}")
+            toast(self, f"Saved {os.path.basename(file_path)}")
 
     def toggle_fullscreen(self, checked):
         if checked:
             self.normal_geometry = self.geometry()
             self.showFullScreen()
-            self.fs_btn.setText("🗗 Exit Fullscreen")
+            self.fs_btn.setText("Exit full screen")
+            self.fs_btn.setIcon(icon("shrink"))
             self.fs_btn.setChecked(True)
         else:
             self.showNormal()
@@ -1643,7 +1907,8 @@ class SingleStreamModal(QDialog):
                     self.setGeometry(x, y, w, h)
                 else:
                     self.resize(1280, 720)
-            self.fs_btn.setText("🖵 Fullscreen")
+            self.fs_btn.setText("Full screen")
+            self.fs_btn.setIcon(icon("expand"))
             self.fs_btn.setChecked(False)
             QTimer.singleShot(50, self.render_frame)
 
@@ -1668,7 +1933,8 @@ class SingleStreamModal(QDialog):
 
     def eventFilter(self, obj, event):
         if self.remote_control_enabled and obj == self.viewport:
-            if event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+            if event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress,
+                                QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseButtonRelease):
                 self._dispatch_mouse_event(event)
                 return True
             elif event.type() == QEvent.Type.Wheel:
@@ -1737,7 +2003,7 @@ class SingleStreamModal(QDialog):
 
             event_name = "mouse_move"
             button_str = "left"
-            if event.type() == QEvent.Type.MouseButtonPress or event.type() == QEvent.Type.MouseButtonRelease:
+            if event.type() != QEvent.Type.MouseMove:
                 event_name = "mouse_click"
                 if event.button() == Qt.MouseButton.LeftButton:
                     button_str = "left"
@@ -1752,7 +2018,7 @@ class SingleStreamModal(QDialog):
                 "screen_w": self.last_frame_size[0],
                 "screen_h": self.last_frame_size[1],
                 "button": button_str,
-                "pressed": (event.type() == QEvent.Type.MouseButtonPress)
+                "pressed": (event.type() != QEvent.Type.MouseButtonRelease)
             })
             self.server_thread.send_to_client(self.client_id, pkt)
 
@@ -1828,6 +2094,36 @@ class SingleStreamModal(QDialog):
 
 # --- SHARE SCREEN DIALOG ---
 
+def dialog_layout(dialog, title, description=""):
+    """Common heading and spacing for the dashboard dialogs."""
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(26, 24, 26, 24)
+    layout.setSpacing(14)
+    title_lbl = QLabel(title, dialog)
+    title_lbl.setObjectName("DialogTitle")
+    layout.addWidget(title_lbl)
+    if description:
+        desc_lbl = QLabel(description, dialog)
+        desc_lbl.setObjectName("SoftText")
+        desc_lbl.setTextFormat(Qt.TextFormat.PlainText)
+        desc_lbl.setWordWrap(True)
+        layout.addWidget(desc_lbl)
+    return layout
+
+
+def scroll_list(dialog):
+    """Transparent scrolling list. Returns (scroll area, layout for the rows)."""
+    scroll = QScrollArea(dialog)
+    scroll.setWidgetResizable(True)
+    body = QWidget()
+    body.setObjectName("Clear")
+    rows = QVBoxLayout(body)
+    rows.setContentsMargins(0, 0, 6, 0)
+    rows.setSpacing(6)
+    scroll.setWidget(body)
+    return scroll, rows
+
+
 class ShareScreenDialog(QDialog):
     def __init__(self, source_id, source_name, server_thread, cards, parent=None):
         super().__init__(parent)
@@ -1837,196 +2133,366 @@ class ShareScreenDialog(QDialog):
         self.cards = cards # client_id -> StreamCard
 
         self.setWindowTitle(f"Share Screen - {self.source_name}")
-        self.setFixedSize(500, 520)
-        self.setStyleSheet("background-color: #0F172A; color: #F8FAFC;")
-
+        self.resize(480, 540)
         self.init_ui()
 
     def init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
-
-        # Header
-        title = QLabel("↗ Project & Share Screen", self)
-        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #00F3FF;")
-        layout.addWidget(title)
-
-        desc = QLabel(f"Project <b>{self.source_name}</b> live directly to other employee PC screens as a pop-up window.", self)
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
-        layout.addWidget(desc)
+        layout = dialog_layout(self, "Share screen",
+                               f"Show {self.source_name} live on other PCs, in its own window.")
 
         # Check existing active share for this source
-        active_sess_id, active_sess = self.server_thread.get_active_share_for_source(self.source_id)
-
-        # Targets Box
-        targets_label = QLabel("Select Target Employee PCs:", self)
-        targets_label.setStyleSheet("font-weight: 600; color: #F8FAFC; margin-top: 4px;")
-        layout.addWidget(targets_label)
-
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { background-color: #1E293B; border: 1px solid #334155; border-radius: 8px; }")
-        
-        scroll_content = QWidget()
-        scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(12, 12, 12, 12)
-        scroll_layout.setSpacing(8)
+        shares = self.server_thread.get_shares_for_source(self.source_id)
+        active_targets = set().union(*(s["targets"] for s in shares))
+        scroll, rows = scroll_list(self)
 
         self.target_checkboxes = {} # client_id -> QCheckBox
         available_clients = [c for c in self.cards.values() if c.client_id != self.source_id and c.status != "offline"]
 
         if available_clients:
-            # Select All checkbox
-            self.select_all_cb = QCheckBox("Select All Connected PCs", scroll_content)
-            self.select_all_cb.setStyleSheet("color: #00F3FF; font-weight: bold; margin-bottom: 6px;")
-            def on_select_all(state):
-                checked = (state == Qt.CheckState.Checked.value or state == 2)
-                for cb in self.target_checkboxes.values():
-                    cb.setChecked(checked)
-            self.select_all_cb.stateChanged.connect(on_select_all)
-            scroll_layout.addWidget(self.select_all_cb)
-
-            active_targets = active_sess.get("targets", set()) if active_sess else set()
+            self.select_all_cb = CheckBox("Select all connected PCs", self)
+            self.select_all_cb.toggled.connect(
+                lambda checked: [cb.setChecked(checked) for cb in self.target_checkboxes.values()])
+            layout.addWidget(self.select_all_cb)
 
             for card in available_clients:
-                cid = card.client_id
-                cname = card.info.get('name', 'Employee PC')
-                cip = card.info.get('ip', '')
-                cb = QCheckBox(f"🖥️ {cname} ({cip})", scroll_content)
-                cb.setStyleSheet("color: #F8FAFC; font-size: 13px; padding: 2px;")
-                if cid in active_targets:
-                    cb.setChecked(True)
-                self.target_checkboxes[cid] = cb
-                scroll_layout.addWidget(cb)
+                row = QFrame(self)
+                row.setObjectName("ListRow")
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(12, 6, 12, 6)
+                cb = CheckBox(card.info.get('name', 'Employee PC').replace("&", "&&"), row)
+                cb.setChecked(card.client_id in active_targets)
+                self.target_checkboxes[card.client_id] = cb
+                row_layout.addWidget(cb, stretch=1)
+                ip_lbl = QLabel(card.info.get('ip', ''), row)
+                ip_lbl.setObjectName("SmallText")
+                row_layout.addWidget(ip_lbl)
+                rows.addWidget(row)
         else:
-            empty_lbl = QLabel("No other active employee PCs connected.\nConnect employee PCs to project this screen.", scroll_content)
-            empty_lbl.setStyleSheet("color: #64748B; font-style: italic; padding: 16px;")
+            empty_lbl = QLabel("No other PC is connected right now.", self)
+            empty_lbl.setObjectName("SoftText")
             empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            scroll_layout.addWidget(empty_lbl)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_content)
+            rows.addWidget(empty_lbl)
+        rows.addStretch()
         layout.addWidget(scroll, stretch=1)
 
-        # Allow Remote Control toggle
-        self.control_cb = QCheckBox("🎮 Allow Target PCs to Remote Control this Screen", self)
-        self.control_cb.setStyleSheet("color: #10B981; font-weight: 600; font-size: 13px;")
-        if active_sess:
-            self.control_cb.setChecked(active_sess.get("allow_remote", True))
-        else:
-            self.control_cb.setChecked(True)
+        self.control_cb = CheckBox("Let them control this screen", self)
+        self.control_cb.setChecked(any(s["allow_remote"] for s in shares) if shares else True)
         layout.addWidget(self.control_cb)
 
-        # Action Buttons
         btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(12)
-
-        if active_sess_id:
-            status_lbl = QLabel(f"● Sharing active ({len(active_sess.get('targets', []))} targets)", self)
-            status_lbl.setStyleSheet("color: #10B981; font-weight: bold;")
-            layout.addWidget(status_lbl)
-
-            stop_btn = QPushButton("⏹ Stop Sharing", self)
-            stop_btn.setStyleSheet("background-color: rgba(239, 68, 68, 0.25); border: 1px solid #EF4444; border-radius: 8px; color: #EF4444; padding: 10px; font-weight: 700;")
+        btn_layout.setSpacing(10)
+        if shares:
+            stop_btn = make_button(f"Stop sharing ({len(active_targets)})",
+                                   kind="DangerButton", parent=self)
             def on_stop():
-                self.server_thread.stop_share_session(active_sess_id)
-                QMessageBox.information(self, "Stopped", f"Stopped sharing {self.source_name}.")
+                self.server_thread.stop_all_shares_for_source(self.source_id)
+                toast(self.parent(), f"Stopped sharing {self.source_name}")
                 self.accept()
             stop_btn.clicked.connect(on_stop)
             btn_layout.addWidget(stop_btn)
+        btn_layout.addStretch()
+        cancel_btn = make_button("Cancel", parent=self)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        btn_layout.addWidget(cancel_btn)
 
-        apply_btn = QPushButton("Update / Start Sharing" if active_sess_id else "Start Sharing Screen", self)
-        apply_btn.setStyleSheet("background-color: rgba(0, 243, 255, 0.25); border: 1px solid #00F3FF; border-radius: 8px; color: #00F3FF; padding: 10px; font-weight: 700;")
-        
+        apply_btn = make_button("Update sharing" if shares else "Start sharing",
+                                kind="GlassButtonPrimary", parent=self)
+        apply_btn.setDefault(True)
+        apply_btn.setEnabled(bool(available_clients))
+
         def on_start():
             selected = [cid for cid, cb in self.target_checkboxes.items() if cb.isChecked()]
             if not selected:
-                QMessageBox.warning(self, "No Target Selected", "Please select at least one employee PC to share screen with.")
+                toast(self, "Choose at least one PC first")
                 return
 
-            if active_sess_id:
-                self.server_thread.stop_share_session(active_sess_id)
+            self.server_thread.stop_all_shares_for_source(self.source_id)
 
             allow_control = self.control_cb.isChecked()
             self.server_thread.start_share_session(self.source_id, self.source_name, selected, allow_remote=allow_control)
-            QMessageBox.information(self, "Sharing Started", f"Now projecting {self.source_name} to {len(selected)} client PC(s).")
+            toast(self.parent(), f"Sharing {self.source_name} with {len(selected)} PC(s)")
             self.accept()
 
         apply_btn.clicked.connect(on_start)
         btn_layout.addWidget(apply_btn)
-
         layout.addLayout(btn_layout)
 
 
 # --- SETTINGS DIALOG ---
 
 class SettingsDialog(QDialog):
-    def __init__(self, current_port, parent=None):
+    def __init__(self, current_port, background="", old_code_pcs=(), parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Application Configuration")
-        self.setFixedSize(420, 360)
-        self.setStyleSheet("background-color: #0F172A; color: #F8FAFC;")
+        self.background = background
+        self.setWindowTitle("Settings")
+        self.resize(520, 650)
 
-        layout = QVBoxLayout(self)
+        layout = dialog_layout(self, "Settings")
         form = QFormLayout()
+        form.setSpacing(12)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         self.port_spin = QSpinBox(self)
+        self.port_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.port_spin.setRange(1024, 65535)
         self.port_spin.setValue(current_port)
-        form.addRow("Server Port:", self.port_spin)
+        form.addRow("Server port", self.port_spin)
 
-        self.preset_combo = QComboBox(self)
+        self.preset_combo = ComboBox(self)
         self.preset_combo.addItems(["Low", "Medium", "High"])
         self.preset_combo.setCurrentText(Config.DEFAULT_QUALITY_PRESET)
-        form.addRow("Global Frame Quality:", self.preset_combo)
+        form.addRow("Picture quality", self.preset_combo)
 
         self.fps_spin = QSpinBox(self)
+        self.fps_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         self.fps_spin.setRange(1, 120)
         self.fps_spin.setValue(Config.DEFAULT_TARGET_FPS)
-        form.addRow("Global Target FPS Cap:", self.fps_spin)
+        form.addRow("Highest FPS", self.fps_spin)
 
         self.pass_edit = QLineEdit(self)
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.pass_edit.setText(Config.MASTER_ADMIN_PASSWORD)
-        form.addRow("Admin Password:", self.pass_edit)
+        self.pass_edit.setPlaceholderText("Leave empty to keep the current one")
+        form.addRow("New password", self.pass_edit)
 
+        code_row = QHBoxLayout()
+        self.code_edit = QLineEdit(Config.OFFICE_CODE, self)
+        self.code_edit.setPlaceholderText("Not set")
+        self.code_edit.setMaxLength(40)
+        code_row.addWidget(self.code_edit, stretch=1)
+        code_btn = make_button("Create", tooltip="Create a new office code", parent=self)
+        code_btn.clicked.connect(lambda: self.code_edit.setText(new_office_code()))
+        code_row.addWidget(code_btn)
+        form.addRow("Office code", code_row)
+
+        self.old_code_cb = CheckBox("Also let in PCs without the office code", self)
+        self.old_code_cb.setChecked(Config.ALLOW_OLD_CODE)
+        form.addRow("", self.old_code_cb)
+        self.code_note = QLabel(self)
+        self.code_note.setObjectName("SmallText")
+        self.code_note.setTextFormat(Qt.TextFormat.PlainText)
+        self.code_note.setWordWrap(True)
+        self.old_code_pcs = list(old_code_pcs)
+        self.code_edit.textChanged.connect(self.update_code_note)
+        self.old_code_cb.toggled.connect(self.update_code_note)
+        self.update_code_note()
+        form.addRow("", self.code_note)
+
+        picture_row = QHBoxLayout()
+        self.background_lbl = ElidedLabel("", self)
+        self.background_lbl.setObjectName("SoftText")
+        picture_row.addWidget(self.background_lbl, stretch=1)
+        choose_btn = make_button("Choose...", tooltip="Choose a background picture", parent=self)
+        choose_btn.clicked.connect(self.choose_background)
+        picture_row.addWidget(choose_btn)
+        self.default_btn = make_button("Default", tooltip="Use the built-in background", parent=self)
+        self.default_btn.clicked.connect(lambda: self.set_background(""))
+        picture_row.addWidget(self.default_btn)
+        form.addRow("Background", picture_row)
+
+        self.autostart_was = autostart_enabled()
+        self.autostart_cb = CheckBox("Open this dashboard when I sign in to Windows", self)
+        self.autostart_cb.setChecked(self.autostart_was)
+        if sys.platform == "win32":
+            form.addRow("Startup", self.autostart_cb)
+        else:
+            self.autostart_cb.hide()
+        self.set_background(background)
         layout.addLayout(form)
-        layout.addSpacing(8)
 
         # Software Maintenance & License
         actions_box = QHBoxLayout()
-        check_update_btn = QPushButton("⚡ Check for Updates", self)
-        check_update_btn.setStyleSheet("background: #1E293B; color: #38BDF8; border: 1px solid #0284C7; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+        check_update_btn = make_button("Check for updates", parent=self)
         check_update_btn.clicked.connect(lambda: manual_check_for_updates(self))
         actions_box.addWidget(check_update_btn)
-
-        license_btn = QPushButton("📜 View License", self)
-        license_btn.setStyleSheet("background: #1E293B; color: #94A3B8; border: 1px solid #475569; padding: 6px 12px; border-radius: 6px; font-weight: bold;")
+        license_btn = make_button("View license", parent=self)
         license_btn.clicked.connect(lambda: show_license_dialog(self))
         actions_box.addWidget(license_btn)
-
+        actions_box.addStretch()
         layout.addLayout(actions_box)
         layout.addStretch()
 
         btn_box = QHBoxLayout()
-        save_btn = QPushButton("Save & Apply", self)
-        save_btn.setProperty("class", "GlassButtonPrimary")
+        version_lbl = QLabel(f"Version {Config.VERSION}", self)
+        version_lbl.setObjectName("SmallText")
+        btn_box.addWidget(version_lbl)
+        btn_box.addStretch()
+        cancel_btn = make_button("Cancel", parent=self)
+        cancel_btn.clicked.connect(self.reject)
+        btn_box.addWidget(cancel_btn)
+        save_btn = make_button("Save", kind="GlassButtonPrimary", parent=self)
         save_btn.clicked.connect(self.on_save)
         btn_box.addWidget(save_btn)
-
         layout.addLayout(btn_box)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+        save_btn.setDefault(True)
+
+    def update_code_note(self, *_):
+        has_code = bool(self.code_edit.text().strip())
+        self.old_code_cb.setEnabled(has_code)
+        if not has_code:
+            self.old_code_cb.setChecked(True)
+            note = "Without an office code, any copy of Overwatch on your network can connect."
+        elif not self.old_code_pcs:
+            note = "Every connected PC uses the office code."
+        else:
+            shown = ", ".join(self.old_code_pcs[:4])
+            if len(self.old_code_pcs) > 4:
+                shown += f" and {len(self.old_code_pcs) - 4} more"
+            note = (f"Still without the code: {shown}. " +
+                    ("Enter it on those PCs, then untick this." if self.old_code_cb.isChecked()
+                     else "They will be disconnected when you save."))
+        self.code_note.setText(note)
+
+    def choose_background(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose background picture", "",
+                                              "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
+        if path:
+            if QImage(path).isNull():
+                toast(self, "That picture could not be opened")
+            else:
+                self.set_background(path)
+
+    def set_background(self, path):
+        self.background = path
+        self.background_lbl.setText(os.path.basename(path) if path else "Office (default)")
+        self.default_btn.setEnabled(bool(path))
 
     def on_save(self):
         new_pass = self.pass_edit.text().strip()
+        code = self.code_edit.text().strip()
+        error = new_secret_error(new_pass, "password") if new_pass else ""
+        if not error and new_pass and code == new_pass:
+            error = "Use a different password and office code"
+        if not error and code and code != Config.OFFICE_CODE:
+            error = new_secret_error(code, "office code")
+        autostart = self.autostart_cb.isChecked()
+        if not error and autostart != self.autostart_was:
+            if set_autostart(autostart):
+                self.autostart_was = autostart
+            else:
+                error = "Windows did not allow the startup change"
+                self.autostart_cb.setChecked(self.autostart_was)
+        if error:
+            toast(self, error, 5)
+            return
         if new_pass:
             Config.MASTER_ADMIN_PASSWORD = new_pass
+        self.code_changed = code != Config.OFFICE_CODE
+        Config.OFFICE_CODE = code
+        Config.ALLOW_OLD_CODE = not code or self.old_code_cb.isChecked()
         Config.DEFAULT_QUALITY_PRESET = self.preset_combo.currentText()
         Config.DEFAULT_TARGET_FPS = self.fps_spin.value()
         Config.DEFAULT_PORT = self.port_spin.value()
         save_server_settings()
         self.accept()
+
+
+# --- GROUPS DIALOG ---
+
+class GroupsDialog(QDialog):
+    """Create groups and put PCs in them. Groups become tabs on the dashboard."""
+    def __init__(self, groups, members, parent=None):
+        """members: list of (key, name, ip, group)."""
+        super().__init__(parent)
+        self.groups = list(groups)
+        self.members = members
+        self.setWindowTitle("Groups")
+        self.resize(560, 560)
+
+        layout = dialog_layout(self, "Groups", "Each group gets its own tab at the top of the dashboard.")
+        add_row = QHBoxLayout()
+        self.name_edit = QLineEdit(self)
+        self.name_edit.setPlaceholderText("New group name, for example Design")
+        self.name_edit.setMaxLength(30)
+        self.name_edit.returnPressed.connect(self.add_group)
+        add_row.addWidget(self.name_edit, stretch=1)
+        add_btn = make_button("Add group", parent=self)
+        add_btn.setAutoDefault(False)
+        add_btn.clicked.connect(self.add_group)
+        add_row.addWidget(add_btn)
+        layout.addLayout(add_row)
+
+        self.delete_combo = ComboBox(self)
+        self.delete_btn = make_button("Delete group", kind="DangerButton", parent=self)
+        self.delete_btn.setAutoDefault(False)
+        self.delete_btn.clicked.connect(self.delete_group)
+        delete_row = QHBoxLayout()
+        delete_row.addWidget(self.delete_combo, stretch=1)
+        delete_row.addWidget(self.delete_btn)
+        layout.addLayout(delete_row)
+
+        scroll, rows = scroll_list(self)
+        self.combos = {}
+        for key, name, ip, group in members:
+            row = QFrame(self)
+            row.setObjectName("ListRow")
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(14, 8, 10, 8)
+            row_layout.addWidget(ElidedLabel(name, row), stretch=1)
+            ip_lbl = QLabel(ip, row)
+            ip_lbl.setObjectName("SmallText")
+            row_layout.addWidget(ip_lbl)
+            combo = ComboBox(row)
+            combo.setFixedWidth(170)
+            combo.setAccessibleName(f"Group for {name}")
+            row_layout.addWidget(combo)
+            self.combos[key] = combo
+            rows.addWidget(row)
+        if not members:
+            empty = QLabel("Connected PCs will be listed here.", self)
+            empty.setObjectName("SoftText")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            rows.addWidget(empty)
+        rows.addStretch()
+        layout.addWidget(scroll, stretch=1)
+        self._fill({key: group for key, _name, _ip, group in members})
+
+        btn_box = QHBoxLayout()
+        btn_box.addStretch()
+        cancel_btn = make_button("Cancel", parent=self)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        btn_box.addWidget(cancel_btn)
+        save_btn = make_button("Save", kind="GlassButtonPrimary", parent=self)
+        save_btn.setAutoDefault(False)
+        save_btn.clicked.connect(self.accept)
+        btn_box.addWidget(save_btn)
+        layout.addLayout(btn_box)
+
+    def _fill(self, chosen):
+        for key, combo in self.combos.items():
+            combo.clear()
+            combo.addItem("No group", "")
+            for group in self.groups:
+                combo.addItem(group, group)
+            combo.setCurrentIndex(max(0, combo.findData(chosen.get(key, ""))))
+        self.delete_combo.clear()
+        self.delete_combo.addItems(self.groups or ["No groups yet"])
+        self.delete_combo.setEnabled(bool(self.groups))
+        self.delete_btn.setEnabled(bool(self.groups))
+
+    def assignments(self):
+        return {key: combo.currentData() for key, combo in self.combos.items()}
+
+    def add_group(self):
+        name = self.name_edit.text().strip()
+        if not name:
+            return
+        if name.casefold() in (g.casefold() for g in self.groups):
+            toast(self, "That group already exists")
+            return
+        chosen = self.assignments()
+        self.groups.append(name)
+        self._fill(chosen)
+        self.delete_combo.setCurrentText(name)
+        self.name_edit.clear()
+
+    def delete_group(self):
+        chosen = self.assignments()
+        self.groups.remove(self.delete_combo.currentText())
+        self._fill(chosen)
 
 
 class PeerRequestNotificationPopup(QFrame):
@@ -2035,126 +2501,76 @@ class PeerRequestNotificationPopup(QFrame):
         super().__init__(parent, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
         self.server_thread = server_thread
         self.setObjectName("NotificationPopup")
-        self.setFixedWidth(360)
-        self.setStyleSheet("""
-            QFrame#NotificationPopup {
-                background-color: rgba(15, 23, 42, 0.98);
-                border: 2px solid rgba(0, 243, 255, 0.6);
-                border-radius: 12px;
-            }
-            QLabel {
-                color: #F8FAFC;
-                font-family: 'Segoe UI', 'Inter', sans-serif;
-            }
-        """)
-        self.layout = QVBoxLayout(self)
-        self.layout.setContentsMargins(16, 16, 16, 16)
-        self.layout.setSpacing(12)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(430)
+        self.outer = QVBoxLayout(self)
+        self.outer.setContentsMargins(16, 16, 16, 16)
+        self.body = None
         self.refresh_ui()
 
     def refresh_ui(self):
-        # Clear layout
-        while self.layout.count():
-            item = self.layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
-        # Header
-        hdr_box = QHBoxLayout()
-        title_lbl = QLabel("🔔 Screen Access Requests", self)
-        title_lbl.setStyleSheet("font-weight: 800; font-size: 14px; color: #00F3FF;")
-        hdr_box.addWidget(title_lbl)
-        hdr_box.addStretch()
-
-        count = len(self.server_thread.pending_peer_requests)
-        cnt_lbl = QLabel(f"{count} pending", self)
-        cnt_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        hdr_box.addWidget(cnt_lbl)
-        self.layout.addLayout(hdr_box)
+        if self.body:
+            self.outer.removeWidget(self.body)
+            self.body.hide()
+            self.body.deleteLater()
+        self.body = QWidget(self)
+        layout = QVBoxLayout(self.body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        title_lbl = QLabel("Screen requests", self.body)
+        title_lbl.setObjectName("PanelTitle")
+        layout.addWidget(title_lbl)
 
         if not self.server_thread.pending_peer_requests:
-            empty_lbl = QLabel("No pending screen access requests.", self)
-            empty_lbl.setStyleSheet("color: #64748B; font-style: italic; padding: 12px 0;")
-            empty_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.layout.addWidget(empty_lbl)
-        else:
-            for req_id, req in list(self.server_thread.pending_peer_requests.items()):
-                req_card = QFrame(self)
-                req_card.setStyleSheet("""
-                    QFrame {
-                        background-color: rgba(30, 41, 59, 0.85);
-                        border: 1px solid #334155;
-                        border-radius: 8px;
-                    }
-                """)
-                card_vbox = QVBoxLayout(req_card)
-                card_vbox.setContentsMargins(10, 10, 10, 10)
-                card_vbox.setSpacing(8)
+            empty_lbl = QLabel("Nothing is waiting.", self.body)
+            empty_lbl.setObjectName("SoftText")
+            layout.addWidget(empty_lbl)
+        for req_id, req in list(self.server_thread.pending_peer_requests.items()):
+            req_card = QFrame(self.body)
+            req_card.setObjectName("ListRow")
+            card_vbox = QVBoxLayout(req_card)
+            card_vbox.setContentsMargins(12, 10, 12, 12)
+            card_vbox.setSpacing(10)
 
-                act_type = req.get("action_type", req.get("mode", "access_screen"))
-                if act_type == "share_my_screen":
-                    act_str = "↗️ Share My Screen"
-                    act_color = "#10B981"
-                else:
-                    act_str = "👁️ Access Screen"
-                    act_color = "#00F3FF"
+            who, target = req.get('requester_name'), req.get('target_name')
+            if req.get("action_type", req.get("mode", "access_screen")) == "share_my_screen":
+                text = f"{who} wants to show their screen to {target}"
+                if req.get("allow_control"):
+                    text += " and let them control it"
+                choices = [("Approve", False)]
+            else:
+                text = f"{who} wants to open the screen of {target}"
+                choices = [("View only", False), ("View and control", True)]
+            info_lbl = QLabel(text, req_card)
+            info_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            info_lbl.setWordWrap(True)
+            card_vbox.addWidget(info_lbl)
 
-                info_lbl = QLabel(
-                    f"<b>{req.get('requester_name')}</b> ➔ <b>{req.get('target_name')}</b><br>"
-                    f"<span style='color: {act_color}; font-size: 11px;'>Requesting {act_str}</span>",
-                    req_card
-                )
-                info_lbl.setWordWrap(True)
-                card_vbox.addWidget(info_lbl)
-
-                btn_row = QHBoxLayout()
-                btn_row.setSpacing(8)
-
-                reject_btn = QPushButton("❌ Reject", req_card)
-                reject_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: rgba(239, 68, 68, 0.2);
-                        border: 1px solid #EF4444;
-                        border-radius: 6px;
-                        color: #EF4444;
-                        font-weight: 700;
-                        padding: 5px 10px;
-                        font-size: 11px;
-                    }
-                    QPushButton:hover {
-                        background-color: rgba(239, 68, 68, 0.45);
-                        color: #FFFFFF;
-                    }
-                """)
-                reject_btn.clicked.connect(lambda checked, rid=req_id: self.reject_request(rid))
-                btn_row.addWidget(reject_btn)
-
-                approve_btn = QPushButton("✅ Approve", req_card)
-                approve_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: rgba(16, 185, 129, 0.25);
-                        border: 1px solid #10B981;
-                        border-radius: 6px;
-                        color: #10B981;
-                        font-weight: 700;
-                        padding: 5px 10px;
-                        font-size: 11px;
-                    }
-                    QPushButton:hover {
-                        background-color: rgba(16, 185, 129, 0.5);
-                        color: #FFFFFF;
-                    }
-                """)
-                approve_btn.clicked.connect(lambda checked, rid=req_id: self.approve_request(rid))
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(8)
+            reject_btn = make_button("Reject", kind="DangerButton", parent=req_card)
+            reject_btn.clicked.connect(lambda checked, rid=req_id: self.reject_request(rid))
+            btn_row.addWidget(reject_btn)
+            for label, control in choices:
+                # Giving control is the bigger step, so it is not the highlighted choice
+                approve_btn = make_button(label, kind="GlassButton" if control else "GlassButtonPrimary", parent=req_card)
+                approve_btn.clicked.connect(lambda checked, rid=req_id, c=control: self.approve_request(rid, c))
                 btn_row.addWidget(approve_btn)
+            card_vbox.addLayout(btn_row)
+            layout.addWidget(req_card)
 
-                card_vbox.addLayout(btn_row)
-                self.layout.addWidget(req_card)
-
+        self.outer.addWidget(self.body)
         self.adjustSize()
 
-    def approve_request(self, req_id):
-        self.server_thread.admin_approve_peer_request(req_id)
+    def paintEvent(self, event):
+        # A see-through popup window does not get its background from the stylesheet
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.fillPath(rounded(self.rect(), 16), QColor("#35302D"))
+        paint_outline(painter, self.rect(), 16, "#6B6460")
+
+    def approve_request(self, req_id, allow_control=False):
+        self.server_thread.admin_approve_peer_request(req_id, allow_control)
         self.refresh_ui()
         if not self.server_thread.pending_peer_requests:
             self.hide()
@@ -2173,21 +2589,36 @@ class MasterDashboardWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"{Config.APP_NAME} - LAN Live Screen Monitor Master v{Config.VERSION}")
         self.resize(1366, 768)
+        self.setMinimumSize(1120, 640)
 
         # Set App Icon
         bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
         icon_path = os.path.join(bundle_dir, "app_icon.ico")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
+        set_taskbar_identity(self)
 
         self.cards = {} # client_id -> StreamCard
+        self.state = DashboardState()
+        self.focused_id = None
+        self.current_tab = "all"      # "all", "offline" or "group:<name>"
+        self.show_all = False         # True while the full grid is open
         self.active_modal = None
         self.notif_popup = None
+        self._group_tab_count = 0
+        self._refused = set()         # PCs already reported for a wrong office code
+        self._exited = set()          # PCs where a person closed Overwatch
 
-        # Stacked Widget to handle Login Overlay -> Main Dashboard Transition
-        self.stacked_widget = QStackedWidget(self)
-        self.stacked_widget.setStyleSheet("background-color: #0F172A;")
-        self.setCentralWidget(self.stacked_widget)
+        # Load QSS Glassmorphism Stylesheet
+        self.load_stylesheet()
+
+        # Blurred background behind both the login and the dashboard
+        self.backdrop = Backdrop(self.state["background"], self)
+        backdrop_layout = QVBoxLayout(self.backdrop)
+        backdrop_layout.setContentsMargins(0, 0, 0, 0)
+        self.setCentralWidget(self.backdrop)
+        self.stacked_widget = QStackedWidget(self.backdrop)
+        backdrop_layout.addWidget(self.stacked_widget)
 
         # 1. Login Page
         self.login_page = self.create_login_page()
@@ -2200,14 +2631,14 @@ class MasterDashboardWindow(QMainWindow):
 
         # Show Login Page First
         self.stacked_widget.setCurrentWidget(self.login_page)
-
-        # Load QSS Glassmorphism Stylesheet
-        self.load_stylesheet()
+        self.login_pass_input.setFocus()
 
         # Start WebSocket Server Thread
         self.server_thread = MasterWebSocketServer(host=Config.DEFAULT_HOST, port=Config.DEFAULT_PORT)
         self.server_thread.client_connected.connect(self.on_client_connected)
         self.server_thread.client_disconnected.connect(self.on_client_disconnected)
+        self.server_thread.client_refused.connect(self.on_client_refused)
+        self.server_thread.client_exited.connect(self._exited.add)
         self.server_thread.frame_received.connect(self.on_frame_received)
         self.server_thread.share_state_changed.connect(self.update_share_indicators)
         self.server_thread.peer_requests_updated.connect(self.update_bell_indicator)
@@ -2225,91 +2656,62 @@ class MasterDashboardWindow(QMainWindow):
         start_silent_daily_update_check()
 
     def load_stylesheet(self):
-        # Try multiple locations: PyInstaller bundle, cx_Freeze exe dir, script dir
-        candidates = [
-            getattr(sys, '_MEIPASS', ''),
-            os.path.dirname(sys.executable),
-            os.path.dirname(os.path.abspath(__file__)),
-        ]
-        for base_dir in candidates:
-            if not base_dir:
-                continue
-            qss_path = os.path.join(base_dir, "style.qss")
-            if os.path.exists(qss_path):
-                with open(qss_path, "r", encoding="utf-8") as f:
-                    self.setStyleSheet(f.read())
-                return
+        qss_path = resource_path("style.qss")
+        if qss_path:
+            with open(qss_path, "r", encoding="utf-8") as f:
+                self.setStyleSheet(f.read())
 
     def create_login_page(self):
         login_container = QWidget()
-        login_container.setStyleSheet("background-color: #0F172A;")
-        
         outer_layout = QVBoxLayout(login_container)
         outer_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
         card = QFrame(login_container)
-        card.setFixedSize(400, 320)
-        card.setStyleSheet("""
-            QFrame {
-                background-color: rgba(30, 41, 59, 0.85);
-                border: 1px solid rgba(0, 243, 255, 0.4);
-                border-radius: 16px;
-            }
-            QLabel {
-                color: #F8FAFC;
-            }
-            QLineEdit {
-                background-color: rgba(15, 23, 42, 0.9);
-                border: 1px solid rgba(255, 255, 255, 0.2);
-                border-radius: 10px;
-                padding: 12px;
-                color: #FFFFFF;
-                font-size: 14px;
-            }
-            QLineEdit:focus {
-                border: 1px solid #00F3FF;
-            }
-            QPushButton {
-                background-color: rgba(0, 243, 255, 0.25);
-                border: 1px solid #00F3FF;
-                border-radius: 10px;
-                color: #00F3FF;
-                padding: 12px;
-                font-weight: 700;
-                font-size: 14px;
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 243, 255, 0.45);
-                color: #FFFFFF;
-            }
-        """)
-
+        card.setObjectName("LoginCard")
+        card.setFixedWidth(400)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(30, 30, 30, 30)
-        card_layout.setSpacing(16)
+        card_layout.setContentsMargins(34, 34, 34, 30)
+        card_layout.setSpacing(12)
 
-        title = QLabel("🔐 MASTER MONITOR LOGIN", card)
-        title.setStyleSheet("font-size: 18px; font-weight: 800; color: #00F3FF;")
+        logo_lbl = QLabel(card)
+        logo_lbl.setPixmap(logo_pixmap(76))
+        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        card_layout.addWidget(logo_lbl)
+
+        title = QLabel(Config.APP_NAME, card)
+        title.setObjectName("LoginTitle")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(title)
 
-        subtitle = QLabel("Enter Admin Access Password to unlock:", card)
-        subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        # First run, or still the old default: create a password instead of asking for one
+        self.creating_password = not admin_password_is_set()
+        subtitle = QLabel("Create an admin password" if self.creating_password else "Enter the admin password", card)
+        subtitle.setObjectName("SoftText")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(subtitle)
+        card_layout.addSpacing(6)
 
         self.login_pass_input = QLineEdit(card)
         self.login_pass_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.login_pass_input.setPlaceholderText("Password (Default: admin)")
+        self.login_pass_input.setPlaceholderText(
+            f"New password (at least {Config.MIN_SECRET_LENGTH} characters)" if self.creating_password else "Password")
         self.login_pass_input.returnPressed.connect(self.verify_login_password)
         card_layout.addWidget(self.login_pass_input)
 
+        self.login_repeat_input = QLineEdit(card)
+        self.login_repeat_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.login_repeat_input.setPlaceholderText("Same password again")
+        self.login_repeat_input.returnPressed.connect(self.verify_login_password)
+        self.login_repeat_input.setVisible(self.creating_password)
+        card_layout.addWidget(self.login_repeat_input)
+
         self.login_err_msg = QLabel("", card)
-        self.login_err_msg.setStyleSheet("color: #EF4444; font-size: 12px; font-weight: 600;")
+        self.login_err_msg.setObjectName("ErrorText")
         self.login_err_msg.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.login_err_msg.hide()
         card_layout.addWidget(self.login_err_msg)
 
-        unlock_btn = QPushButton("Unlock Dashboard", card)
+        unlock_btn = make_button("Save and open" if self.creating_password else "Open dashboard", kind="GlassButtonPrimary", parent=card)
         unlock_btn.clicked.connect(self.verify_login_password)
         card_layout.addWidget(unlock_btn)
 
@@ -2318,227 +2720,458 @@ class MasterDashboardWindow(QMainWindow):
 
     def verify_login_password(self):
         entered = self.login_pass_input.text().strip()
-        if entered.lower() == Config.MASTER_ADMIN_PASSWORD.lower():
-            self.stacked_widget.setCurrentIndex(1)
-        else:
-            self.login_err_msg.setText("❌ Incorrect Password. Access Denied.")
+        error = ""
+        if self.creating_password:
+            error = new_secret_error(entered, "password")
+            if not error and entered != self.login_repeat_input.text().strip():
+                error = "The two passwords are not the same"
+            if not error:
+                Config.MASTER_ADMIN_PASSWORD = entered
+                save_server_settings()
+                self.creating_password = False
+        elif not same_secret(entered, Config.MASTER_ADMIN_PASSWORD):
+            error = "That password is not correct. Capital letters matter."
+        self.login_err_msg.setText(error)
+        self.login_err_msg.setVisible(bool(error))
+        if error:
             self.login_pass_input.selectAll()
+            self.login_pass_input.setFocus()
+        else:
+            self.login_pass_input.clear()
+            self.login_repeat_input.clear()
+            self.stacked_widget.setCurrentIndex(1)
+
+    # --- Layout ---
 
     def init_dashboard_ui(self, page_widget):
         root_layout = QHBoxLayout(page_widget)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        root_layout.setContentsMargins(14, 16, 16, 16)
+        root_layout.setSpacing(12)
 
-        # 1. Glassmorphism Sidebar Navigation
-        sidebar = QFrame(page_widget)
-        sidebar.setObjectName("SidebarFrame")
-        sidebar.setFixedWidth(220)
-        sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(16, 24, 16, 24)
-        sb_layout.setSpacing(12)
-
-        # Header / Branding (Overwatch Logo + Name + Version)
-        logo_layout = QHBoxLayout()
-        logo_layout.setSpacing(10)
-        logo_layout.setContentsMargins(0, 0, 0, 10)
-
-        bundle_dir = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-        logo_pix = None
-        for path_opt in [
-            os.path.join(bundle_dir, "logo", "overwatch_transparent.png"),
-            os.path.join(bundle_dir, "logo", "overwatch.jpg"),
-            os.path.join(bundle_dir, "app_icon.ico"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo", "overwatch_transparent.png"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo", "overwatch.jpg")
-        ]:
-            if os.path.exists(path_opt):
-                logo_pix = QPixmap(path_opt)
-                if not logo_pix.isNull():
-                    break
-
-        if logo_pix and not logo_pix.isNull():
-            logo_img_lbl = QLabel(sidebar)
-            logo_img_lbl.setPixmap(logo_pix.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            logo_layout.addWidget(logo_img_lbl)
-
-        logo_text_layout = QVBoxLayout()
-        logo_text_layout.setSpacing(1)
-        logo_title = QLabel("OVERWATCH", sidebar)
-        logo_title.setStyleSheet("font-size: 16px; font-weight: 900; color: #FF9C00; letter-spacing: 1px;")
-        logo_ver = QLabel(f"LAN Monitor v{Config.VERSION}", sidebar)
-        logo_ver.setStyleSheet("font-size: 10px; color: #94A3B8; font-weight: 500;")
-        logo_text_layout.addWidget(logo_title)
-        logo_text_layout.addWidget(logo_ver)
-
-        logo_layout.addLayout(logo_text_layout)
-        logo_layout.addStretch()
-        sb_layout.addLayout(logo_layout)
-
+        # 1. Floating icon strip
+        strip = QFrame(page_widget)
+        strip.setObjectName("NavStrip")
+        strip_layout = QVBoxLayout(strip)
+        strip_layout.setContentsMargins(7, 12, 7, 12)
+        strip_layout.setSpacing(8)
+        logo_lbl = QLabel(strip)
+        logo_lbl.setPixmap(logo_pixmap(36))
+        logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        strip_layout.addWidget(logo_lbl)
+        strip_layout.addSpacing(6)
         self.sidebar_buttons = []
+        for icon_name, tip, action in (("home", "Home", self.go_home),
+                                       ("groups", "Groups", self.open_group_rooms),
+                                       ("alert", "Alert all users", self.alert_all_users),
+                                       ("bandwidth", "Bandwidth", self.open_bandwidth_control),
+                                       ("settings", "Settings", self.open_settings)):
+            button = make_button(icon_name=icon_name, kind="NavButton", tooltip=tip, parent=strip)
+            button.clicked.connect(lambda _checked, b=button, a=action: self._run_nav(b, a))
+            strip_layout.addWidget(button)
+            self.sidebar_buttons.append(button)
+        self.sidebar_buttons[0].setProperty("active", "true")
+        root_layout.addWidget(strip, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        btn_grid = QPushButton("  📊 Grid View", sidebar)
-        btn_grid.setObjectName("SidebarButton")
-        btn_grid.setProperty("active", "true")
-        btn_grid.clicked.connect(lambda: self._set_active_sidebar(btn_grid))
-        sb_layout.addWidget(btn_grid)
-        self.sidebar_buttons.append(btn_grid)
+        # 2. Main glass panel
+        panel = QFrame(page_widget)
+        panel.setObjectName("MainPanel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(16, 14, 16, 14)
+        panel_layout.setSpacing(12)
+        root_layout.addWidget(panel, stretch=1)
 
-        btn_rooms = QPushButton("  🏢 Group / Rooms", sidebar)
-        btn_rooms.setObjectName("SidebarButton")
-        btn_rooms.clicked.connect(lambda: (self._set_active_sidebar(btn_rooms), self.open_group_rooms()))
-        sb_layout.addWidget(btn_rooms)
-        self.sidebar_buttons.append(btn_rooms)
+        # Top row: search, tabs, share, bell, server
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        self.search_box = QLineEdit(panel)
+        self.search_box.setObjectName("SearchBox")
+        self.search_box.setFixedWidth(240)
+        self.search_box.setPlaceholderText("Search PCs (Ctrl+F)")
+        self.search_box.setAccessibleName("Search PCs")
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.addAction(icon("search", TEXT_SOFT), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_box.textChanged.connect(self.rearrange_grid)
+        self.search_box.returnPressed.connect(self.open_first_match)
+        QShortcut(QKeySequence.StandardKey.Find, self, activated=self._focus_search)
+        top.addWidget(self.search_box)
 
-        btn_bandwidth = QPushButton("  ⚡ Bandwidth Control", sidebar)
-        btn_bandwidth.setObjectName("SidebarButton")
-        btn_bandwidth.clicked.connect(lambda: (self._set_active_sidebar(btn_bandwidth), self.open_bandwidth_control()))
-        sb_layout.addWidget(btn_bandwidth)
-        self.sidebar_buttons.append(btn_bandwidth)
+        self.tabs_layout = QHBoxLayout()
+        self.tabs_layout.setSpacing(4)
+        top.addLayout(self.tabs_layout)
+        top.addStretch()
 
-        btn_alert = QPushButton("  🚨 Alert All Users", sidebar)
-        btn_alert.setObjectName("SidebarButton")
-        btn_alert.clicked.connect(lambda: (self._set_active_sidebar(btn_alert), self.alert_all_users()))
-        sb_layout.addWidget(btn_alert)
-        self.sidebar_buttons.append(btn_alert)
-
-        btn_settings = QPushButton("  ⚙️ App Settings", sidebar)
-        btn_settings.setObjectName("SidebarButton")
-        btn_settings.clicked.connect(lambda: (self._set_active_sidebar(btn_settings), self.open_settings()))
-        sb_layout.addWidget(btn_settings)
-        self.sidebar_buttons.append(btn_settings)
-
-        sb_layout.addStretch()
-
-        server_info_lbl = QLabel(f"Server IP:\n{Config.get_local_ip()}:{Config.DEFAULT_PORT}", sidebar)
-        server_info_lbl.setStyleSheet("color: #64748B; font-size: 11px; padding: 8px;")
-        sb_layout.addWidget(server_info_lbl)
-
-        root_layout.addWidget(sidebar)
-
-        # 2. Main Dashboard Area
-        main_area = QWidget(page_widget)
-        ma_layout = QVBoxLayout(main_area)
-        ma_layout.setContentsMargins(0, 0, 0, 0)
-        ma_layout.setSpacing(0)
-
-        # Top Header Bar: [ Title ] -> stretch -> [ Share Admin Screen ] -> [ Connected: X ] -> [ Global Net ] -> [ Bell ]
-        header = QFrame(main_area)
-        header.setObjectName("HeaderFrame")
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(20, 10, 20, 10)
-        h_layout.setSpacing(12)
-
-        title = QLabel("Live Employee Screen Monitor", header)
-        title.setObjectName("HeaderTitle")
-        h_layout.addWidget(title)
-
-        h_layout.addStretch()
-
-        # 1. Share Admin Screen Button (Moved from sidebar to top-right header)
-        self.top_share_admin_btn = QPushButton("🖥️ Share Admin Screen", header)
-        self.top_share_admin_btn.setObjectName("TopShareAdminButton")
-        self.top_share_admin_btn.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(0, 243, 255, 0.15);
-                border: 1px solid rgba(0, 243, 255, 0.5);
-                border-radius: 8px;
-                color: #00F3FF;
-                padding: 6px 14px;
-                font-weight: 700;
-                font-size: 12px;
-            }
-            QPushButton:hover {
-                background-color: rgba(0, 243, 255, 0.35);
-                color: #FFFFFF;
-            }
-        """)
+        self.top_share_admin_btn = make_button("Share my screen", "share",
+                                               tooltip="Show the admin screen on other PCs", parent=panel)
         self.top_share_admin_btn.clicked.connect(self.open_share_admin_screen)
-        h_layout.addWidget(self.top_share_admin_btn)
+        top.addWidget(self.top_share_admin_btn)
 
-        # 2. Connected PCs Badge
-        self.badge_connected = QLabel("Connected: 0 PCs", header)
-        self.badge_connected.setObjectName("HeaderBadge")
-        h_layout.addWidget(self.badge_connected)
-
-        # 3. Global Network Badge
-        self.badge_fps = QLabel("Global Network: 0.0 MB/s", header)
-        self.badge_fps.setObjectName("HeaderBadge")
-        h_layout.addWidget(self.badge_fps)
-
-        # 4. Far-Right Notification Bell Button
-        self.bell_btn = QPushButton("🔔", header)
-        self.bell_btn.setObjectName("NotificationBellButton")
-        self.bell_btn.setFixedSize(38, 32)
-        self.bell_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.bell_btn.setStyleSheet("""
-            QPushButton {
-                background-color: rgba(30, 41, 59, 0.9);
-                border: 1px solid #334155;
-                border-radius: 8px;
-                font-size: 15px;
-                color: #94A3B8;
-            }
-            QPushButton:hover {
-                border-color: #00F3FF;
-                color: #00F3FF;
-                background-color: rgba(51, 65, 85, 0.9);
-            }
-        """)
+        self.bell_btn = make_button(icon_name="bell", kind="RoundButton", tooltip="Screen requests", parent=panel)
+        self.bell_btn.setObjectName("BellButton")
         self.bell_btn.clicked.connect(self.toggle_notification_popup)
-        h_layout.addWidget(self.bell_btn)
+        top.addWidget(self.bell_btn)
 
-        ma_layout.addWidget(header)
+        profile = QFrame(panel)
+        profile.setObjectName("ProfilePill")
+        profile.setToolTip("Employees type this address when they set up their PC")
+        profile_layout = QVBoxLayout(profile)
+        profile_layout.setContentsMargins(18, 5, 18, 5)
+        profile_layout.setSpacing(0)
+        self.badge_connected = QLabel("0 PCs online", profile)
+        self.badge_connected.setStyleSheet("font-weight: 600;")
+        profile_layout.addWidget(self.badge_connected)
+        self.server_address = f"{Config.get_local_ip()}:{Config.DEFAULT_PORT}"
+        address_lbl = QLabel(f"Server {self.server_address}", profile)
+        address_lbl.setObjectName("SmallText")
+        address_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        profile_layout.addWidget(address_lbl)
+        top.addWidget(profile)
+        panel_layout.addLayout(top)
 
-        # Responsive Grid Scroll Area
-        scroll_area = QScrollArea(main_area)
-        scroll_area.setWidgetResizable(True)
+        # Body: pinned and recent on the left, large view and cards on the right
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        self.left_column = QWidget(panel)
+        self.left_column.setFixedWidth(240)
+        left_layout = QVBoxLayout(self.left_column)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+        self.pinned_panel = PcListPanel("Pinned", "Pin the PCs you open most from a card's menu.", self.left_column)
+        self.recent_panel = PcListPanel("Recent", "PCs you open will show here.", self.left_column)
+        for list_panel in (self.pinned_panel, self.recent_panel):
+            list_panel.opened.connect(self.open_by_key)
+            left_layout.addWidget(list_panel, stretch=1)
+        body.addWidget(self.left_column)
 
+        right = QVBoxLayout()
+        right.setSpacing(10)
+        self.focus_view = FocusView(Config.get_local_ip(), panel)
+        self.focus_view.control_requested.connect(lambda cid: self.open_single_view_modal(cid, control=True))
+        self.focus_view.expand_requested.connect(self.open_single_view_modal)
+        self.focus_view.menu_requested.connect(self.show_card_menu)
+        self.focus_view.step_requested.connect(self.step_focus)
+        right.addWidget(self.focus_view, stretch=1)
+
+        self.section_bar = QWidget(panel)
+        section = QHBoxLayout(self.section_bar)
+        section.setContentsMargins(4, 0, 0, 0)
+        self.section_lbl = QLabel("All PCs", self.section_bar)
+        self.section_lbl.setObjectName("SectionTitle")
+        section.addWidget(self.section_lbl)
+        section.addStretch()
+        self.see_all_btn = make_button("See all", parent=self.section_bar)
+        self.see_all_btn.clicked.connect(lambda: self.set_show_all(not self.show_all))
+        section.addWidget(self.see_all_btn)
+        right.addWidget(self.section_bar)
+
+        self.scroll_area = QScrollArea(panel)
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.grid_container = QWidget()
+        self.grid_container.setObjectName("Clear")
         self.grid_layout = QGridLayout(self.grid_container)
-        self.grid_layout.setContentsMargins(24, 24, 24, 24)
-        self.grid_layout.setSpacing(20)
+        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.grid_layout.setSpacing(12)
+        self.grid_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.no_match_lbl = QLabel("", self.grid_container)
+        self.no_match_lbl.setObjectName("SoftText")
+        self.no_match_lbl.hide()
+        self.scroll_area.setWidget(self.grid_container)
+        self.scroll_area.viewport().installEventFilter(self)
+        right.addWidget(self.scroll_area)
+        body.addLayout(right, stretch=1)
+        panel_layout.addLayout(body, stretch=1)
 
-        scroll_area.setWidget(self.grid_container)
-        ma_layout.addWidget(scroll_area)
+        # The small pictures in the lists do not need every frame
+        self.list_timer = QTimer(self)
+        self.list_timer.timeout.connect(lambda: (self.pinned_panel.refresh(), self.recent_panel.refresh()))
+        self.list_timer.start(1500)
 
-        root_layout.addWidget(main_area)
+        self.rebuild_tabs()
+        self.rebuild_lists()
+        self.rearrange_grid()
+
+    def eventFilter(self, obj, event):
+        if obj is self.scroll_area.viewport() and event.type() == QEvent.Type.Resize \
+                and event.size().width() != event.oldSize().width():
+            QTimer.singleShot(0, self.rearrange_grid)
+        return super().eventFilter(obj, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self._visible_group_tabs() != self._group_tab_count:
+            self.rebuild_tabs()
+
+    def _run_nav(self, button, action):
+        """Highlight a strip button while its window is open, then return to Home."""
+        self._set_active_sidebar(button)
+        action()
+        self._set_active_sidebar(self.sidebar_buttons[0])
+
+    def _set_active_sidebar(self, active_btn):
+        for btn in self.sidebar_buttons:
+            restyle(btn, active="true" if btn is active_btn else "false")
+
+    def go_home(self):
+        self.search_box.clear()
+        self.select_tab("all")
+        self.set_show_all(False)
+
+    def set_show_all(self, show_all):
+        self.show_all = show_all
+        self.see_all_btn.setText("Back" if show_all else "See all")
+        self.rearrange_grid()
+
+    # --- Names, groups, pins and recent PCs ---
+
+    def _key(self, card):
+        return DashboardState.key_for(card.client_id, card.info)
+
+    def _card_by_key(self, key):
+        matches = [c for c in self.cards.values() if self._key(c) == key]
+        return next((c for c in matches if c.status != "offline"), matches[0] if matches else None)
+
+    def _apply_saved_info(self, card, info):
+        """Use the admin's own name and group for this PC, when there is one."""
+        key = DashboardState.key_for(card.client_id, info)
+        info = dict(info)
+        info.pop("passcode", None)
+        info["original_name"] = info.get("name", "PC")
+        info["name"] = self.state["names"].get(key) or info["original_name"]
+        card.group = self.state["group_of"].get(key, "")
+        card.set_info(info)
+        if self.state["known"].get(key) != info["name"]:
+            self.state["known"][key] = info["name"]
+            self.state.save()
+
+    def rebuild_lists(self):
+        def rows(keys):
+            result = []
+            for key in keys:
+                card = self._card_by_key(key)
+                name = card.info.get("name") if card else self.state["known"].get(key, key)
+                result.append((key, name, card))
+            return result
+        self.pinned_panel.set_rows(rows(self.state["pinned"]))
+        self.recent_panel.set_rows(rows(self.state["recent"]))
+
+    def toggle_pin(self, client_id):
+        key = self._key(self.cards[client_id])
+        if key in self.state["pinned"]:
+            self.state["pinned"].remove(key)
+        else:
+            self.state["pinned"].append(key)
+        self.state.save()
+        self.rebuild_lists()
+
+    def rename_pc(self, client_id):
+        card = self.cards[client_id]
+        name, ok = QInputDialog.getText(self, "Rename PC", "Name on this dashboard (leave empty for the original):",
+                                        text=card.info.get("name", ""))
+        if not ok:
+            return
+        key, name = self._key(card), name.strip()
+        original = card.info.get("original_name", "PC")
+        if name and name != original:
+            self.state["names"][key] = name
+        else:
+            self.state["names"].pop(key, None)
+        self._apply_saved_info(card, dict(card.info, name=original))
+        self.state.save()
+        self._refresh_views()
+
+    def set_group(self, client_id, group):
+        card = self.cards[client_id]
+        self.state["group_of"][self._key(card)] = group
+        card.group = group
+        self.state.save()
+        self._refresh_views()
+
+    def _refresh_views(self):
+        self.rebuild_lists()
+        self.rearrange_grid()
+        self.focus_view.refresh()
+
+    # --- Tabs, search and cards ---
+
+    def _visible_group_tabs(self):
+        return 2 if self.width() < 1400 else 4
+
+    def rebuild_tabs(self):
+        while self.tabs_layout.count():
+            widget = self.tabs_layout.takeAt(0).widget()
+            if widget:
+                widget.hide()
+                widget.deleteLater()
+        self._group_tab_count = self._visible_group_tabs()
+        groups = self.state["groups"]
+        if self.current_tab.startswith("group:") and self.current_tab[6:] not in groups:
+            self.current_tab = "all"
+
+        def add(text, tab):
+            label = self.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 110).replace("&", "&&")
+            button = make_button(label, kind="Tab")
+            button.setToolTip(text)
+            button.setProperty("active", "true" if tab == self.current_tab else "false")
+            button.clicked.connect(lambda: self.select_tab(tab))
+            self.tabs_layout.addWidget(button)
+
+        add("All", "all")
+        for group in groups[:self._group_tab_count]:
+            add(group, f"group:{group}")
+        hidden = groups[self._group_tab_count:]
+        if hidden:
+            more = make_button("More", kind="Tab", tooltip="More groups")
+            chosen = self.current_tab.startswith("group:") and self.current_tab[6:] in hidden
+            more.setProperty("active", "true" if chosen else "false")
+            menu = QMenu(more)
+            for group in hidden:
+                menu.addAction(group.replace("&", "&&"), lambda g=group: self.select_tab(f"group:{g}"))
+            more.setMenu(menu)
+            self.tabs_layout.addWidget(more)
+        add("Offline", "offline")
+
+    def select_tab(self, tab):
+        self.current_tab = tab
+        # The clicked tab is rebuilt too, so wait until its click has finished
+        QTimer.singleShot(0, self.rebuild_tabs)
+        if self.search_box.text():
+            self.search_box.clear()
+        self.rearrange_grid()
+
+    def visible_cards(self):
+        """Cards for the current search, or the current tab when nothing is typed."""
+        query = self.search_box.text().strip().casefold()
+        cards = list(self.cards.values())
+        if query:
+            return [c for c in cards if any(query in str(value).casefold() for value in (
+                c.info.get("name"), c.info.get("original_name"), c.info.get("hostname"),
+                c.info.get("ip"), c.group))]
+        if self.current_tab == "offline":
+            return [c for c in cards if c.status == "offline"]
+        if self.current_tab.startswith("group:"):
+            return [c for c in cards if c.group == self.current_tab[6:]]
+        return cards
+
+    def rearrange_grid(self, *_):
+        """Rows of cards that scroll up and down, under the large view or alone after 'See all'."""
+        while self.grid_layout.count():
+            self.grid_layout.takeAt(0)
+        shown = self.visible_cards()
+        show_all = self.show_all and bool(self.cards)
+
+        self.left_column.setVisible(not show_all)
+        self.focus_view.setVisible(not show_all)
+        self.section_bar.setVisible(bool(self.cards))
+        self.scroll_area.setVisible(bool(self.cards))
+
+        gap = self.grid_layout.spacing()
+        # Always leave room for the scroll bar, so the cards do not jump when it appears
+        room = max(300, self.scroll_area.width() - 12)
+        columns = max(1, (room + gap) // ((290 if show_all else 230) + gap))
+        card_width = (room - gap * (columns - 1)) // columns
+        row_height = round(card_width * 9 / 16) + StreamCard.FOOTER
+        # One turn of the mouse wheel moves one row
+        self.scroll_area.verticalScrollBar().setSingleStep((row_height + gap) // 3)
+        if show_all:
+            self.scroll_area.setMinimumHeight(0)
+            self.scroll_area.setMaximumHeight(16777215)
+        else:
+            # Let the next row show a little, so it is clear that there is more below
+            peek = gap + 28 if len(shown) > columns else 0
+            self.scroll_area.setFixedHeight(row_height + peek)
+
+        visible_ids = {card.client_id for card in shown}
+        for card in self.cards.values():
+            if card.client_id not in visible_ids:
+                card.hide()
+        for i, card in enumerate(shown):
+            if card.width() != card_width:
+                card.set_width(card_width)
+            self.grid_layout.addWidget(card, i // columns, i % columns)
+            card.show()
+
+        if self.search_box.text().strip():
+            title, empty = "Search results", "No PC matches your search."
+        elif self.current_tab == "offline":
+            title, empty = "Offline", "Every PC is online."
+        elif self.current_tab.startswith("group:"):
+            title, empty = self.current_tab[6:], "No PC is in this group yet. Use a card's menu to add one."
+        else:
+            title, empty = "All PCs", ""
+        self.section_lbl.setText(f"{title} ({len(shown)})")
+        self.no_match_lbl.setText(empty)
+        self.no_match_lbl.setVisible(not shown and bool(self.cards))
+        if not shown and self.cards:
+            self.grid_layout.addWidget(self.no_match_lbl, 0, 0)
+
+    def _focus_search(self):
+        self.search_box.setFocus()
+        self.search_box.selectAll()
+
+    def open_first_match(self):
+        """Type a name and press Enter to open that PC."""
+        if not self.search_box.text().strip():
+            return
+        shown = self.visible_cards()
+        online = [c for c in shown if c.status != "offline"]
+        if online:
+            self.open_single_view_modal(online[0].client_id)
+        else:
+            toast(self, "That PC is offline" if shown else "No PC matches your search")
+
+    def select_pc(self, client_id):
+        if client_id not in self.cards:
+            return
+        self.focused_id = client_id
+        for cid, card in self.cards.items():
+            card.set_selected(cid == client_id)
+        self.focus_view.set_card(self.cards[client_id])
+
+    def step_focus(self, step):
+        ids = [c.client_id for c in self.visible_cards()]
+        if not ids:
+            return
+        index = ids.index(self.focused_id) + step if self.focused_id in ids else 0
+        self.select_pc(ids[index % len(ids)])
+        self.scroll_area.ensureWidgetVisible(self.cards[self.focused_id])
+
+    def show_card_menu(self, client_id, position):
+        if client_id not in self.cards:
+            return
+        card = self.cards[client_id]
+        online = card.status != "offline"
+        menu = QMenu(self)
+        for icon_name, text, action in (
+            ("expand", "Open full view", lambda: self.open_single_view_modal(client_id)),
+            ("control", "Control", lambda: self.open_single_view_modal(client_id, control=True)),
+            ("share", "Share this screen...", lambda: self.open_share_client_dialog(client_id)),
+            ("alert", "Alert this user", lambda: self.alert_user(client_id)),
+        ):
+            menu.addAction(icon(icon_name), text, action).setEnabled(online)
+        menu.addSeparator()
+        pinned = self._key(card) in self.state["pinned"]
+        menu.addAction(icon("pin"), "Unpin" if pinned else "Pin", lambda: self.toggle_pin(client_id))
+        menu.addAction(icon("edit"), "Rename...", lambda: self.rename_pc(client_id))
+        group_menu = menu.addMenu(icon("groups"), "Group")
+        for group in ["", *self.state["groups"]]:
+            action = group_menu.addAction(group.replace("&", "&&") or "No group",
+                                          lambda g=group: self.set_group(client_id, g))
+            action.setCheckable(True)
+            action.setChecked(card.group == group)
+        group_menu.addSeparator()
+        group_menu.addAction("Edit groups...", self.open_group_rooms)
+        menu.exec(position)
+
+    # --- Requests ---
 
     def update_bell_indicator(self):
         count = len(self.server_thread.pending_peer_requests)
-        if count > 0:
-            self.bell_btn.setText(f"🔔 {count}")
-            self.bell_btn.setFixedWidth(54)
-            self.bell_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(245, 158, 11, 0.25);
-                    border: 1px solid #F59E0B;
-                    border-radius: 8px;
-                    font-size: 13px;
-                    font-weight: 800;
-                    color: #F59E0B;
-                }
-                QPushButton:hover {
-                    background-color: rgba(245, 158, 11, 0.45);
-                    color: #FFFFFF;
-                }
-            """)
-        else:
-            self.bell_btn.setText("🔔")
-            self.bell_btn.setFixedSize(38, 32)
-            self.bell_btn.setStyleSheet("""
-                QPushButton {
-                    background-color: rgba(30, 41, 59, 0.9);
-                    border: 1px solid #334155;
-                    border-radius: 8px;
-                    font-size: 15px;
-                    color: #94A3B8;
-                }
-                QPushButton:hover {
-                    border-color: #00F3FF;
-                    color: #00F3FF;
-                    background-color: rgba(51, 65, 85, 0.9);
-                }
-            """)
+        self.bell_btn.setIcon(icon("bell", "#1C1A19" if count else TEXT))
+        self.bell_btn.setText(str(count) if count else "")
+        tip = f"{count} screen request(s) waiting" if count else "Screen requests"
+        self.bell_btn.setToolTip(tip)
+        self.bell_btn.setAccessibleName(tip)
+        restyle(self.bell_btn, waiting="true" if count else "false")
 
         if self.notif_popup and self.notif_popup.isVisible():
             self.notif_popup.refresh_ui()
@@ -2553,82 +3186,133 @@ class MasterDashboardWindow(QMainWindow):
             self.notif_popup.refresh_ui()
             # Position right under bell button
             bell_pos = self.bell_btn.mapToGlobal(self.bell_btn.rect().bottomRight())
-            popup_w = self.notif_popup.sizeHint().width()
-            self.notif_popup.move(bell_pos.x() - popup_w, bell_pos.y() + 6)
+            self.notif_popup.move(bell_pos.x() - self.notif_popup.width(), bell_pos.y() + 8)
             self.notif_popup.show()
             self.notif_popup.raise_()
 
-    def rearrange_grid(self):
-        """Rearrange cards into a fluid responsive 3-column grid."""
-        # Clear layout first
-        for i in reversed(range(self.grid_layout.count())):
-            item = self.grid_layout.itemAt(i)
-            if item.widget():
-                self.grid_layout.removeWidget(item.widget())
-
-        for i, card in enumerate(self.cards.values()):
-            row = i // 3
-            col = i % 3
-            self.grid_layout.addWidget(card, row, col)
+    # --- Server events ---
 
     def on_client_connected(self, client_id, info):
         if client_id in self.cards:
             card = self.cards[client_id]
-            card.info = info
+            self._apply_saved_info(card, info)
             card.set_active()
         else:
             card = StreamCard(client_id=client_id, info=info, parent=self.grid_container)
+            card.selected.connect(self.select_pc)
             card.expand_requested.connect(self.open_single_view_modal)
-            card.share_requested.connect(self.open_share_client_dialog)
+            card.menu_requested.connect(self.show_card_menu)
             card.swap_requested.connect(self.swap_cards)
-            self.cards[client_id] = card
-            self.rearrange_grid()
+            self._apply_saved_info(card, info)
 
+            # Same PC back with a new IP address: replace its old offline card
+            key = self._key(card)
+            for old_id, old in list(self.cards.items()):
+                if old.status == "offline" and self._key(old) == key:
+                    del self.cards[old_id]
+                    if self.focused_id == old_id:
+                        self.focused_id = None
+                    old.hide()
+                    old.deleteLater()
+
+            self.cards[client_id] = card
+            order = {k: i for i, k in enumerate(self.state["order"])}
+            self.cards = dict(sorted(self.cards.items(),
+                                     key=lambda item: order.get(self._key(item[1]), len(order))))
+
+        focused = self.cards.get(self.focused_id)
+        if focused is None or (focused.status == "offline" and focused is not card):
+            self.select_pc(client_id)
+        elif focused is card:
+            self.focus_view.refresh()
+        self.rebuild_lists()
+        self.rearrange_grid()
         self.update_header_stats()
         self.update_share_indicators()
 
-    def swap_cards(self, source_id, target_id):
-        items = list(self.cards.items())
-        try:
-            source_idx = next(i for i, (k, v) in enumerate(items) if k == source_id)
-            target_idx = next(i for i, (k, v) in enumerate(items) if k == target_id)
-            items[source_idx], items[target_idx] = items[target_idx], items[source_idx]
-            self.cards = dict(items)
-            self.rearrange_grid()
-        except StopIteration:
-            pass
+    def on_client_refused(self, name, ip):
+        """Refused PCs try again every few seconds, so say it once for each."""
+        if ip not in self._refused:
+            self._refused.add(ip)
+            toast(self, f"{name} ({ip}) could not connect: wrong office code", 8)
 
-        self.update_header_stats()
+    def swap_cards(self, source_id, target_id):
+        if source_id not in self.cards or target_id not in self.cards:
+            return
+        items = list(self.cards.items())
+        ids = [cid for cid, _card in items]
+        a, b = ids.index(source_id), ids.index(target_id)
+        items[a], items[b] = items[b], items[a]
+        self.cards = dict(items)
+
+        # Keep the places of PCs that are not connected right now
+        keys = [self._key(card) for card in self.cards.values()]
+        self.state["order"] = keys + [k for k in self.state["order"] if k not in keys]
+        self.state.save()
+        self.rearrange_grid()
 
     def on_client_disconnected(self, client_id):
         if client_id in self.cards:
-            self.cards[client_id].set_offline()
+            card = self.cards[client_id]
+            closed = client_id in self._exited
+            self._exited.discard(client_id)
+            card.set_offline("closed" if closed else "lost")
+            if client_id == self.focused_id:
+                self.focus_view.refresh()
+            if self.active_modal and self.active_modal.client_id == client_id:
+                toast(self.active_modal, f"{card.info.get('name')} went offline", 6)
+            self.rebuild_lists()
+            self.rearrange_grid()
         self.update_header_stats()
         self.update_share_indicators()
 
     def on_frame_received(self, client_id, frame_bytes, metadata):
         if client_id in self.cards:
             card = self.cards[client_id]
-            if card.status == "offline":
-                card.set_active()
-                self.update_header_stats()
+            was_offline = card.status == "offline"
             card.update_frame(frame_bytes, metadata)
+            if was_offline:
+                self.update_header_stats()
+                self._refresh_views()
+            elif client_id == self.focused_id:
+                self.focus_view.update_frame()
 
         # Update modal stream if active
         if self.active_modal and self.active_modal.client_id == client_id:
             self.active_modal.update_frame(frame_bytes, metadata)
 
     def update_header_stats(self):
-        server_active = len(self.server_thread.active_clients) if hasattr(self, 'server_thread') and self.server_thread else 0
-        card_active = sum(1 for c in self.cards.values() if c.status != "offline")
-        active_count = max(server_active, card_active)
-        self.badge_connected.setText(f"Connected: {active_count} PCs")
+        online = sum(1 for c in self.cards.values() if c.status != "offline")
+        total = len(self.cards)
+        self.badge_connected.setText(f"{online} of {total} online" if total else "0 PCs online")
 
-    def open_single_view_modal(self, client_id):
+    # --- Actions ---
+
+    def open_by_key(self, key):
+        card = self._card_by_key(key)
+        if card and card.status != "offline":
+            # The clicked row is rebuilt when the PC opens, so wait until its click has finished
+            QTimer.singleShot(0, lambda: self.open_single_view_modal(card.client_id))
+        else:
+            if card:
+                self.select_pc(card.client_id)
+            toast(self, f"{self.state['known'].get(key, key)} is offline")
+
+    def open_single_view_modal(self, client_id, control=False):
         if client_id not in self.cards:
             return
 
         card = self.cards[client_id]
+        if card.status == "offline":
+            self.select_pc(client_id)
+            toast(self, f"{card.info.get('name')} is offline")
+            return
+        self.select_pc(client_id)
+        key = self._key(card)
+        self.state["recent"] = [key, *(k for k in self.state["recent"] if k != key)][:8]
+        self.state.save()
+        self.rebuild_lists()
+
         modal = SingleStreamModal(
             client_id=client_id,
             info=card.info,
@@ -2637,9 +3321,13 @@ class MasterDashboardWindow(QMainWindow):
         )
         if card.last_frame_bytes:
             modal.update_frame(card.last_frame_bytes, card.last_metadata or {})
+        previous_modal = self.active_modal
         self.active_modal = modal
+        if control:
+            QTimer.singleShot(0, modal.rc_btn.click)
         modal.exec()
-        self.active_modal = None
+        self.active_modal = previous_modal
+        modal.deleteLater()
 
     def open_share_client_dialog(self, client_id):
         if client_id not in self.cards:
@@ -2670,143 +3358,115 @@ class MasterDashboardWindow(QMainWindow):
         active_source_ids = set(s.get("source_id") for s in self.server_thread.share_sessions.values())
         for cid, card in self.cards.items():
             card.set_share_active(cid in active_source_ids)
-
-    def _set_active_sidebar(self, active_btn):
-        """Toggle active visual state across sidebar buttons."""
-        for btn in self.sidebar_buttons:
-            btn.setProperty("active", "true" if btn is active_btn else "false")
-            btn.style().unpolish(btn)
-            btn.style().polish(btn)
+        sharing = "ADMIN_PC" in active_source_ids
+        self.top_share_admin_btn.setText("Sharing my screen" if sharing else "Share my screen")
+        self.top_share_admin_btn.setIcon(icon("share", "#1C1A19" if sharing else TEXT))
+        restyle(self.top_share_admin_btn, on="true" if sharing else "false")
 
     def open_group_rooms(self):
-        dlg = QDialog(self)
-        dlg.setWindowTitle("Group / Rooms Management")
-        dlg.setFixedSize(500, 400)
-        dlg.setStyleSheet("background-color: #0F172A; color: #F8FAFC;")
-
-        layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
-
-        title = QLabel("🏢 Group / Room Assignments", dlg)
-        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #00F3FF;")
-        layout.addWidget(title)
-
-        desc = QLabel("Assign connected PCs to rooms or departments for organized monitoring.", dlg)
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
-        layout.addWidget(desc)
-
-        # List currently connected clients
-        if self.cards:
-            for cid, card in self.cards.items():
-                row = QFrame(dlg)
-                row.setStyleSheet("background-color: rgba(30, 41, 59, 0.8); border-radius: 8px; padding: 8px;")
-                row_layout = QHBoxLayout(row)
-                name_lbl = QLabel(f"🖥️ {card.info.get('name', cid)}", row)
-                name_lbl.setStyleSheet("color: #F8FAFC; font-weight: 600;")
-                row_layout.addWidget(name_lbl)
-                ip_lbl = QLabel(f"{card.info.get('ip', '')}", row)
-                ip_lbl.setStyleSheet("color: #64748B;")
-                row_layout.addWidget(ip_lbl)
-                row_layout.addStretch()
-                group_combo = QComboBox(row)
-                group_combo.addItems(["Default", "Office A", "Office B", "Server Room", "Remote"])
-                group_combo.setStyleSheet("background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155; border-radius: 6px; padding: 4px 8px;")
-                row_layout.addWidget(group_combo)
-                layout.addWidget(row)
-        else:
-            empty = QLabel("No clients connected yet. Connect employee PCs to assign them to rooms.", dlg)
-            empty.setStyleSheet("color: #475569; font-style: italic; padding: 20px;")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            layout.addWidget(empty)
-
-        layout.addStretch()
-
-        close_btn = QPushButton("Close", dlg)
-        close_btn.setStyleSheet("background-color: rgba(0, 243, 255, 0.2); border: 1px solid #00F3FF; border-radius: 8px; color: #00F3FF; padding: 10px; font-weight: 600;")
-        close_btn.clicked.connect(dlg.accept)
-        layout.addWidget(close_btn)
-
-        dlg.exec()
+        members = [(self._key(c), c.info.get("name", "PC"), str(c.info.get("ip", "")), c.group)
+                   for c in self.cards.values()]
+        dlg = GroupsDialog(self.state["groups"], members, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.state["groups"] = dlg.groups
+        group_of = {**self.state["group_of"], **dlg.assignments()}
+        self.state["group_of"] = {k: g for k, g in group_of.items() if g in dlg.groups}
+        for card in self.cards.values():
+            card.group = self.state["group_of"].get(self._key(card), "")
+        self.state.save()
+        self.rebuild_tabs()
+        self._refresh_views()
 
     def open_bandwidth_control(self):
         dlg = QDialog(self)
-        dlg.setWindowTitle("Bandwidth Control")
-        dlg.setFixedSize(450, 380)
-        dlg.setStyleSheet("background-color: #0F172A; color: #F8FAFC;")
-
-        layout = QVBoxLayout(dlg)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(16)
-
-        title = QLabel("⚡ Bandwidth Control Panel", dlg)
-        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #00F3FF;")
-        layout.addWidget(title)
-
-        desc = QLabel("Adjust global streaming quality and FPS to optimize network bandwidth usage.", dlg)
-        desc.setWordWrap(True)
-        desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
-        layout.addWidget(desc)
+        dlg.setWindowTitle("Bandwidth")
+        dlg.resize(460, 300)
+        layout = dialog_layout(dlg, "Bandwidth", "Lower quality and FPS use less of your office network.")
 
         form = QFormLayout()
-        form.setSpacing(12)
-
-        quality_combo = QComboBox(dlg)
-        quality_combo.addItems(["Low (45% JPEG, 50% Scale)", "Medium (65% JPEG, 75% Scale)", "High (85% JPEG, 100% Scale)"])
-        preset_idx_map = {"Low": 0, "Medium": 1, "High": 2}
-        quality_combo.setCurrentIndex(preset_idx_map.get(Config.DEFAULT_QUALITY_PRESET, 1))
-        quality_combo.setStyleSheet("background-color: #1E293B; color: #F8FAFC; border: 1px solid #334155; border-radius: 6px; padding: 6px;")
-        form.addRow("Streaming Quality:", quality_combo)
+        form.setSpacing(14)
+        quality_combo = ComboBox(dlg)
+        presets = ["Low", "Medium", "High"]
+        for preset in presets:
+            values = Config.QUALITY_PRESETS[preset]
+            quality_combo.addItem(f"{preset} (size {int(values['scale'] * 100)}%, JPEG {values['jpeg_quality']})", preset)
+        quality_combo.setCurrentIndex(max(0, quality_combo.findData(Config.DEFAULT_QUALITY_PRESET)))
+        form.addRow("Picture quality", quality_combo)
 
         fps_slider = QSlider(Qt.Orientation.Horizontal, dlg)
         fps_slider.setRange(5, 60)
         fps_slider.setValue(Config.DEFAULT_TARGET_FPS)
-        fps_lbl = QLabel(f"{Config.DEFAULT_TARGET_FPS} FPS", dlg)
+        fps_lbl = QLabel(f"{fps_slider.value()} FPS", dlg)
+        fps_lbl.setMinimumWidth(52)
         fps_slider.valueChanged.connect(lambda v: fps_lbl.setText(f"{v} FPS"))
-
         fps_box = QHBoxLayout()
         fps_box.addWidget(fps_slider)
         fps_box.addWidget(fps_lbl)
-        form.addRow("Max Target FPS:", fps_box)
-
+        form.addRow("Highest FPS", fps_box)
         layout.addLayout(form)
         layout.addStretch()
 
         btn_box = QHBoxLayout()
-        apply_btn = QPushButton("Apply to All Clients", dlg)
-        apply_btn.setProperty("class", "GlassButtonPrimary")
+        btn_box.addStretch()
+        cancel_btn = make_button("Cancel", parent=dlg)
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(dlg.reject)
+        btn_box.addWidget(cancel_btn)
+        apply_btn = make_button("Apply to all PCs", kind="GlassButtonPrimary", parent=dlg)
+        apply_btn.setDefault(True)
         def on_apply():
-            preset_map = {0: "Low", 1: "Medium", 2: "High"}
-            chosen_preset = preset_map[quality_combo.currentIndex()]
-            chosen_fps = fps_slider.value()
-            Config.DEFAULT_QUALITY_PRESET = chosen_preset
-            Config.DEFAULT_TARGET_FPS = chosen_fps
+            Config.DEFAULT_QUALITY_PRESET = quality_combo.currentData()
+            Config.DEFAULT_TARGET_FPS = fps_slider.value()
             save_server_settings()
-            pkt = Protocol.create_quality_update(preset_name=chosen_preset, target_fps=chosen_fps)
+            pkt = Protocol.create_quality_update(preset_name=Config.DEFAULT_QUALITY_PRESET, target_fps=Config.DEFAULT_TARGET_FPS)
             self.server_thread.broadcast(pkt)
-            QMessageBox.information(dlg, "Settings Applied", f"Bandwidth configuration saved & dispatched to all clients.\nQuality: {chosen_preset} | FPS: {chosen_fps}")
+            toast(self, f"{Config.DEFAULT_QUALITY_PRESET} quality, {Config.DEFAULT_TARGET_FPS} FPS sent to all PCs")
             dlg.accept()
         apply_btn.clicked.connect(on_apply)
         btn_box.addWidget(apply_btn)
-
         layout.addLayout(btn_box)
         dlg.exec()
 
     def open_settings(self):
-        dlg = SettingsDialog(current_port=self.server_thread.port, parent=self)
+        dlg = SettingsDialog(current_port=self.server_thread.port, background=self.state["background"],
+                             old_code_pcs=self.server_thread.old_code_clients(), parent=self)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            save_server_settings()
-            QMessageBox.information(
-                self, 
-                "Settings Saved", 
-                "Application settings saved.\n\nNote: If you changed the server port, please restart Overwatch Master Dashboard for the new port to take effect."
-            )
+            if dlg.code_changed:
+                self.server_thread.recheck_codes()
+                self._refused.clear()
+            if not Config.ALLOW_OLD_CODE:
+                self.server_thread.disconnect_old_code_clients()
+            if dlg.background != self.state["background"]:
+                self.state["background"] = dlg.background
+                self.state.save()
+                self.backdrop.set_image(dlg.background)
+            if Config.DEFAULT_PORT != self.server_thread.port:
+                toast(self, "Saved. Restart Overwatch to use the new port.", 6)
+            else:
+                toast(self, "Settings saved")
+
+    def alert_user(self, client_id):
+        pkt = Protocol.create_alert_packet(image_b64=get_attention_image_b64())
+        self.server_thread.send_to_client(client_id, pkt)
+        toast(self, f"Alert sent to {self.cards[client_id].info.get('name')}")
 
     def alert_all_users(self):
+        online = sum(1 for c in self.cards.values() if c.status != "offline")
+        if not online:
+            toast(self, "No PC is online")
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Alert all users")
+        box.setText(f"Show the attention alert on all {online} online PC(s)?")
+        send_btn = box.addButton("Send alert", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is not send_btn:
+            return
         pkt = Protocol.create_alert_packet(image_b64=get_attention_image_b64())
         self.server_thread.broadcast(pkt)
-        QMessageBox.information(self, "Alert Sent", "Attention alert popup sent to all connected client screens!")
+        toast(self, f"Alert sent to {online} PC(s)")
 
     ping_all_clients = alert_all_users
 
@@ -2820,9 +3480,11 @@ class MasterDashboardWindow(QMainWindow):
 
 def ensure_firewall_rule():
     """Ensure Windows Firewall allows incoming connections on the server port.
-    Creates the rule via an elevated subprocess (UAC prompt) if it doesn't exist."""
+    Creates the rule via an elevated subprocess (UAC prompt) if it doesn't exist.
+    Returns False when the rule is missing and Windows opened the dashboard at sign-in:
+    nobody asked for a permission popup then, so the dashboard shows a message instead."""
     if sys.platform != "win32":
-        return
+        return True
 
     rule_name = "LAN Screen Monitor Server"
     port = str(Config.DEFAULT_PORT)
@@ -2834,9 +3496,12 @@ def ensure_firewall_rule():
             capture_output=True, text=True, timeout=10
         )
         if rule_name in result.stdout:
-            return  # Rule already exists
+            return True  # Rule already exists
     except Exception:
         pass
+
+    if "--at-login" in sys.argv:
+        return False
 
     try:
         # Inform the user before UAC prompt appears
@@ -2873,13 +3538,14 @@ def ensure_firewall_rule():
             )
     except Exception as e:
         print(f"[Firewall] Error creating rule: {e}")
+    return True
 
 
 def main(instance_controller=None):
     try:
         if sys.platform == "win32":
             import ctypes
-            myappid = "blackbox.overwatch.lanmonitor.4_7_0"
+            myappid = Config.WINDOWS_APP_ID
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
         load_server_settings()
@@ -2898,9 +3564,11 @@ def main(instance_controller=None):
         if os.path.exists(icon_path):
             app.setWindowIcon(QIcon(icon_path))
 
-        ensure_firewall_rule()
+        firewall_ready = ensure_firewall_rule()
         window = MasterDashboardWindow()
         window.show()
+        if not firewall_ready:
+            toast(window, "PCs cannot connect yet: close Overwatch and open it yourself once to allow it in the firewall", 20)
 
         if instance_controller:
             def handle_activate(_msg):

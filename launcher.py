@@ -5,6 +5,7 @@ Displays a role selection screen on first launch, then starts the selected mode.
 
 import sys
 import os
+import re
 import json
 import traceback
 
@@ -65,14 +66,18 @@ def cleanup_installation_residue():
 def cleanup_older_installations():
     """Detects and uninstalls any legacy/duplicate versions of Overwatch or
     LAN Screen Monitor from Windows Installer so users never have two versions installed."""
-    if sys.platform != "win32":
+    # Running from source must never uninstall the copy that is in use on this PC
+    if sys.platform != "win32" or not getattr(sys, 'frozen', False):
         return
 
     try:
         import winreg
         import subprocess
 
-        current_ver = Config.VERSION
+        def as_numbers(version):
+            return [int(n) for n in re.findall(r"\d+", str(version))]
+
+        current_ver = as_numbers(Config.VERSION)
         roots = [winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER]
         subpaths = [
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -97,7 +102,7 @@ def cleanup_older_installations():
                                     pass
 
                                 name_lower = display_name.lower()
-                                if ("overwatch" in name_lower or "lan screen monitor" in name_lower) and display_version and display_version != current_ver:
+                                if ("overwatch" in name_lower or "lan screen monitor" in name_lower) and display_version and as_numbers(display_version) < current_ver:
                                     print(f"[Launcher] Found older version: {display_name} v{display_version} ({subkey_name}). Triggering silent removal...")
                                     if subkey_name.startswith("{") and subkey_name.endswith("}"):
                                         subprocess.Popen(f'msiexec.exe /x {subkey_name} /qn', shell=True)
@@ -162,6 +167,8 @@ def show_role_selector():
     window.setWindowTitle(f"{Config.APP_NAME} - Setup")
     if os.path.exists(icon_path):
         window.setWindowIcon(QIcon(icon_path))
+    from glass_ui import set_taskbar_identity
+    set_taskbar_identity(window)
 
     window.setFixedSize(700, 480)
     window.setStyleSheet("""
@@ -318,6 +325,8 @@ def launch_client(instance_controller=None):
                 ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, work_dir, 1)
                 if ret > 32:
                     sys.exit(0)
+                # Declined: carry on without admin rights, and do not ask a second time
+                sys.argv.append("--no-elevate")
         except Exception:
             pass
     from employee_client import main as client_main
@@ -340,7 +349,7 @@ def main():
                     except Exception:
                         pass
 
-            myappid = "blackbox.overwatch.lanmonitor.4_8_0"
+            myappid = Config.WINDOWS_APP_ID
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
 
         # Clean any old leftover files or residue from previous installations/upgrades

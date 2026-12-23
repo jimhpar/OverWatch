@@ -26,6 +26,7 @@ class PacketType:
     PEER_REQUEST_RESOLVED = "PEER_REQUEST_RESOLVED"
     CURSOR_UPDATE = "CURSOR_UPDATE"
     CLIENT_STOP_SHARE_REQ = "CLIENT_STOP_SHARE_REQ"
+    CLIENT_EXIT = "CLIENT_EXIT"  # Client -> Server: a person closed Overwatch
     SHARE_STATUS_UPDATE = "SHARE_STATUS_UPDATE"
 
 class Protocol:
@@ -155,9 +156,10 @@ class Protocol:
         })
 
     @staticmethod
-    def create_peer_share_request(requester_id, requester_name, target_id, action_type="access_screen"):
+    def create_peer_share_request(requester_id, requester_name, target_id, action_type="access_screen", allow_control=False):
         return json.dumps({
             "type": PacketType.PEER_SHARE_REQ,
+            "allow_control": allow_control,
             "requester_id": requester_id,
             "requester_name": requester_name,
             "target_id": target_id,
@@ -181,9 +183,10 @@ class Protocol:
         })
 
     @staticmethod
-    def create_peer_prompt_response(request_id, requester_id, target_id, accepted, action_type="access_screen"):
+    def create_peer_prompt_response(request_id, requester_id, target_id, accepted, action_type="access_screen", allow_control=False):
         return json.dumps({
             "type": PacketType.PEER_PROMPT_RESP,
+            "allow_control": allow_control,
             "request_id": request_id,
             "requester_id": requester_id,
             "target_id": target_id,
@@ -224,6 +227,10 @@ class Protocol:
         return json.dumps(pkt)
 
     @staticmethod
+    def create_client_exit():
+        return json.dumps({"type": PacketType.CLIENT_EXIT, "timestamp": time.time()})
+
+    @staticmethod
     def create_client_stop_share_request(client_id):
         return json.dumps({
             "type": PacketType.CLIENT_STOP_SHARE_REQ,
@@ -246,3 +253,15 @@ class Protocol:
             return json.loads(raw_data)
         except Exception:
             return None
+
+
+def screen_point(params, screen):
+    """Where a remote mouse event lands on this PC. x and y are fractions of the shared picture.
+    screen is the captured monitor (left, top, width, height). The picture is often smaller than
+    the monitor, so the size sent with the event is used only while the monitor is unknown."""
+    screen = screen or {}
+    width = screen.get("width") or params.get("screen_w", 1920)
+    height = screen.get("height") or params.get("screen_h", 1080)
+    x = min(width - 1, max(0, int(params.get("x", 0) * width)))
+    y = min(height - 1, max(0, int(params.get("y", 0) * height)))
+    return screen.get("left", 0) + x, screen.get("top", 0) + y

@@ -11,6 +11,9 @@ import os
 import sys
 from cx_Freeze import setup, Executable
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config import Config  # the version is kept in one place
+
 # Collect Visual C++ Redistributable DLLs so client PCs without VC++ Redistributable can load PyQt6
 _vcredist_files = []
 if sys.platform == "win32":
@@ -37,7 +40,9 @@ build_exe_options = {
     ],
     "include_files": [
         "app_icon.ico",
+        "app_logo.png",
         "style.qss",
+        "glass_ui.py",
         "config.py",
         "protocol.py",
         "master_dashboard.py",
@@ -118,8 +123,8 @@ executables = [
 
 setup(
     name="Overwatch",
-    version="4.8.0",
-    description="Overwatch LAN Live Screen Monitoring System v4.8.0",
+    version=Config.VERSION,
+    description=f"Overwatch LAN Live Screen Monitoring System v{Config.VERSION}",
     author="Blackbox THC",
     author_email="",
     options={
